@@ -1,0 +1,11 @@
+[package]
+name = "auxora"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A native kinetic lyrics display for PhoneDeck"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
