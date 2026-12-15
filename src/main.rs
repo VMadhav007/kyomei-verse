@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
-use timeline::{Clock, Timeline};
+use timeline::{AuraToken, Clock, Timeline};
 use view::{
     Action, Appearance, Background, Frame, Geometry, Mode, MotionLayer, Renderer, TITLE_BAR_HEIGHT,
 };
@@ -97,6 +97,8 @@ struct State {
     clock: Clock,
     port: u16,
     reduced: bool,
+    snap_position: Option<u64>,
+    palette: Option<(u32, u32)>,
     message: &'static str,
     error: Option<String>,
     hover: Option<Action>,
@@ -114,6 +116,8 @@ impl State {
         };
         Self {
             mode: Mode::default(),
+            snap_position: None,
+            palette: None,
             scene_from: 0.,
             scene_changed: clock.anchor,
             appearance: Appearance::default(),
@@ -174,11 +178,13 @@ impl State {
                 duration: timeline.duration,
             };
         }
+        self.snap_position = Some(self.position(Instant::now()));
         self.local = Some(LocalLyrics {
             title,
             timeline,
             track,
         });
+        self.request_palette();
         self.error = None;
         Ok(())
     }
@@ -196,6 +202,16 @@ impl State {
         self.online.as_ref()
     }
 
+    fn request_palette(&self) {
+        if self.mode == Mode::Aura
+            && self.palette.is_none()
+            && self.selected_timeline().is_some()
+            && let (Some(bridge), Some(playback)) = (&self.bridge, &self.playback)
+        {
+            bridge.palette(&playback.key);
+        }
+    }
+
     fn process_events(&mut self) -> bool {
         let mut redraw = false;
         while let Some(event) = self
@@ -208,6 +224,11 @@ impl State {
             let playback_event = matches!(event, Event::Playback(_));
             redraw |= !playback_event;
             match event {
+                Event::Palette(key, colors) => {
+                    if self.playback.as_ref().is_some_and(|p| p.key == key) {
+                        self.palette = Some(colors);
+                    }
+                }
                 Event::Artwork(key, bytes) => {
                     if self
                         .playback
@@ -234,7 +255,13 @@ impl State {
                         .is_some_and(|playback| playback.key == key)
                     {
                         match result {
-                            Ok(timeline) => self.online = Some(timeline),
+                            Ok(timeline) => {
+                                if self.local.is_none() && self.mode == Mode::Aura {
+                                    self.snap_position = Some(self.position(Instant::now()));
+                                }
+                                self.online = Some(timeline);
+                                self.request_palette();
+                            }
                             Err(message) => self.message = message,
                         }
                     }
@@ -254,6 +281,7 @@ impl State {
             .is_none_or(|previous| previous.key != playback.key);
         if changed {
             self.artwork = None;
+            self.palette = None;
             self.online = None;
             self.error = None;
             if !playback.key.is_empty() {
@@ -284,15 +312,33 @@ impl State {
                 || old.next != playback.next
                 || old.seek != playback.seek
         });
-        let reported = playback.clock;
+        let mut reported = playback.clock;
         let projected = self.position(reported.anchor);
+        let aura = self.mode == Mode::Aura;
+        if aura
+            && !changed
+            && reported.rate > 0.
+            && self.clock.rate == reported.rate
+            && self
+                .playback
+                .as_ref()
+                .is_some_and(|old| old.event == playback.event)
+            && projected.abs_diff(reported.position) < 100
+        {
+            reported.position =
+                (projected as f64 * 0.75 + reported.position as f64 * 0.25).round() as u64;
+        }
         // Ignore small sampling jitter. Apply rate changes and seeks at once.
-        let resync = changed
+        let resync = (aura && projected != reported.position)
+            || changed
             || (reported.rate == 0. && projected != reported.position)
             || self.clock.rate != reported.rate
             || self.clock.duration != reported.duration
             || projected.abs_diff(reported.position) > 16;
         if resync {
+            if changed || projected.abs_diff(reported.position) > 240 {
+                self.snap_position = Some(reported.position);
+            }
             self.clock = reported;
         }
         self.playback = Some(playback);
@@ -366,6 +412,9 @@ impl State {
                 }
                 _ => {}
             }
+            if position.abs_diff(self.clock.position) > 240 {
+                self.snap_position = Some(self.clock.position);
+            }
             self.clock.anchor = now;
         }
     }
@@ -390,12 +439,12 @@ impl State {
         self.scene_from = self.scene_progress(now);
         self.scene_changed = now;
         let returning = self.mode.immersive() && !mode.immersive();
-        if self.mode == Mode::Space {
+        if matches!(self.mode, Mode::Space | Mode::Aura) {
             if let Some(local) = &mut self.local {
-                local.timeline.clear_space_cues();
+                local.timeline.clear_style_cues();
             }
             if let Some(online) = &mut self.online {
-                online.clear_space_cues();
+                online.clear_style_cues();
             }
         }
         if let Some(i) = self.mode.background_slot() {
@@ -405,6 +454,10 @@ impl State {
             .background_slot()
             .map_or(Background::Album, |i| self.backgrounds[i]);
         self.mode = mode;
+        if mode == Mode::Aura {
+            self.snap_position = Some(self.position(now));
+            self.request_palette();
+        }
         if returning {
             self.dock.hide_after = Some(now + std::time::Duration::from_secs(2));
         } else if mode.immersive() {
@@ -486,6 +539,8 @@ impl State {
             pressed: self.pressed,
             focus: self.focus.filter(|&action| self.enabled(action)),
             reduced: self.reduced,
+            snap_position: self.snap_position,
+            palette: self.palette.unwrap_or((0xe10600, 0xc8920a)),
             toggle: self.enabled(Action::Toggle),
             previous: self.enabled(Action::Prev),
             next: self.enabled(Action::Next),
@@ -497,8 +552,8 @@ impl State {
         if self.reduced {
             return None;
         }
-        if self.mode == Mode::Space {
-            return Some(view::SPACE_FRAME_MS);
+        if matches!(self.mode, Mode::Space | Mode::Aura) {
+            return Some(view::GLOW_FRAME_MS);
         }
         (self.mode.background_slot().is_some() && self.appearance.background == Background::Liquid)
             .then_some(view::LIQUID_FRAME_MS)
@@ -516,6 +571,18 @@ impl State {
                 index: cue.map_or(usize::MAX, |(i, _)| i),
                 word: cue.map(|(_, line)| line.beats().partition_point(|b| b.at <= position)),
                 line_motion: (!self.reduced).then_some(position / self.mode.frame_ms()),
+            });
+        }
+        if self.mode == Mode::Aura {
+            let tokens = timeline.aura_tokens();
+            let count = AuraToken::active(tokens, position);
+            let (cursor, stretch) =
+                AuraToken::motion(tokens, count, position, self.reduced, self.snap_position);
+            let moving = count > 0 && (stretch > 0. || cursor < (count - 1) as f64);
+            return Some(LyricVisual {
+                index: count,
+                word: None,
+                line_motion: moving.then_some(position / self.mode.frame_ms()),
             });
         }
         if matches!(self.mode, Mode::Poster | Mode::Pop) {
@@ -579,7 +646,14 @@ impl State {
             let interval = self.mode.frame_ms();
             delay = delay.min(interval - position % interval);
         }
-        if let Some(timeline) = timeline {
+        if let Some(timeline) = timeline
+            && self.mode == Mode::Aura
+        {
+            let tokens = timeline.aura_tokens();
+            if let Some(next) = tokens.get(AuraToken::active(tokens, position)) {
+                delay = delay.min(next.at.ceil() as u64 - position);
+            }
+        } else if let Some(timeline) = timeline {
             let upcoming = timeline
                 .lines
                 .partition_point(|line| line.start <= position);
@@ -632,7 +706,6 @@ struct App {
     last_dock_visibility: f64,
     last_scene_progress: f64,
     last_background_frame: Option<u64>,
-    last_clock_minute: Option<u64>,
     main_loop: Handle,
     timer: u32,
     tick: u32,
@@ -681,7 +754,7 @@ impl App {
             && dock.from != f64::from(dock.open)
             && now.saturating_duration_since(dock.changed) < DOCK_ANIMATION;
         let visibility = dock.visibility(now, self.state.reduced);
-        let stage_resize = matches!(self.state.mode, Mode::Pop | Mode::Orbit)
+        let stage_resize = matches!(self.state.mode, Mode::Pop | Mode::Orbit | Mode::Aura)
             && (visibility == 0.) != (self.last_dock_visibility == 0.);
         let redraw_dock = visibility != self.last_dock_visibility;
         self.last_dock_visibility = visibility;
@@ -693,16 +766,17 @@ impl App {
                 .map(|deadline| (deadline - now).as_millis().max(1) as u32)
         };
         let progress_visible = scene_progress < 1. || visibility > 0.;
-        let clock = (self.visible && self.state.mode == Mode::Constellation).then(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64
-        });
-        let minute = clock.map(|ms| ms / 60000);
-        let clock_changed = minute.is_some() && self.last_clock_minute != minute;
-        self.last_clock_minute = minute;
         let lyric = self.state.lyric_visual(now);
+        if self.state.mode == Mode::Aura
+            && let (Some(snap), Some(timeline), Some(visual)) = (
+                self.state.snap_position,
+                self.state.selected_timeline(),
+                lyric,
+            )
+            && AuraToken::active(timeline.aura_tokens(), snap) != visual.index
+        {
+            self.state.snap_position = None;
+        }
         if self.visible {
             let background_frame = self
                 .state
@@ -726,7 +800,6 @@ impl App {
             let cue = |l: Option<LyricVisual>| l.map(|v| (v.index, v.word));
             if force
                 || redraw_scene
-                || clock_changed
                 || (self.state.mode == Mode::Constellation && cue(lyric) != cue(self.last_lyric))
             {
                 unsafe { gtk_widget_queue_draw(self.trail) };
@@ -768,14 +841,10 @@ impl App {
             return;
         }
         self.stop_tick();
-        let delay = [
-            dock_delay,
-            clock.map(|ms| (60000 - ms % 60000) as u32),
-            self.state.next_redraw(now, progress_visible),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let delay = [dock_delay, self.state.next_redraw(now, progress_visible)]
+            .into_iter()
+            .flatten()
+            .min();
         if let Some(delay) = delay.filter(|_| self.visible) {
             self.timer = unsafe { g_timeout_add(delay, redraw, ptr::null_mut()) };
         }
@@ -859,6 +928,7 @@ impl App {
                 self.state.show_scene(Mode::Constellation, Instant::now());
                 self.state.appearance.menu_open = false;
             }
+            Action::Aura => self.state.show_scene(Mode::Aura, Instant::now()),
             Action::Orbit => self.state.show_scene(Mode::Orbit, Instant::now()),
             Action::Pop => self.state.show_scene(Mode::Pop, Instant::now()),
             Action::Poster => {
@@ -996,7 +1066,7 @@ extern "C" fn draw_motion(widget: Handle, cr: Handle, _: c_int, _: c_int, _: Han
             MotionLayer::Lyrics
                 if matches!(
                     app.state.mode,
-                    Mode::Space | Mode::Poster | Mode::Pop | Mode::Orbit
+                    Mode::Space | Mode::Poster | Mode::Pop | Mode::Orbit | Mode::Aura
                 ) =>
             {
                 Instant::now()
@@ -1390,7 +1460,6 @@ fn run(state: State) -> Result<(), String> {
             last_dock_visibility: 0.,
             last_scene_progress: 0.,
             last_background_frame: None,
-            last_clock_minute: None,
             main_loop,
             timer: 0,
             tick: 0,
@@ -1433,6 +1502,7 @@ fn launch() -> Result<(), String> {
             Some("--live") => live = Some(true),
             Some("--reduce-motion") => reduced = true,
             Some("--constellation") => mode = Mode::Constellation,
+            Some("--aura" | "--voxel" | "--stack") => mode = Mode::Aura,
             Some("--orbit") => mode = Mode::Orbit,
             Some("--pop") => mode = Mode::Pop,
             Some("--poster") => mode = Mode::Poster,
@@ -1459,7 +1529,7 @@ fn launch() -> Result<(), String> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Auxora — kinetic lyrics for the Linux desktop\n\nUsage: auxora [--live] [--port PORT] [--lrc FILE] [--cover IMAGE] [--constellation | --space | --poster | --pop | --orbit] [--reduce-motion]\n       auxora --snapshot FILE.png [--constellation | --space | --poster | --pop | --orbit]\n\nSpace  Play/pause     ←/→  Seek 5 seconds     F11  Fullscreen\nCtrl+O Open LRC       M    Appearance menu"
+                    "Auxora — kinetic lyrics for the Linux desktop\n\nUsage: auxora [--live] [--port PORT] [--lrc FILE] [--cover IMAGE] [--constellation | --space | --poster | --pop | --orbit | --aura] [--reduce-motion]\n       auxora --snapshot FILE.png [--constellation | --space | --poster | --pop | --orbit | --aura]\n\nSpace  Play/pause     ←/→  Seek 5 seconds     F11  Fullscreen\nCtrl+O Open LRC       M    Appearance menu"
                 );
                 return Ok(());
             }
@@ -1554,7 +1624,7 @@ mod style_tests {
         state.show_scene(Mode::Space, now);
         assert_eq!(
             state.next_redraw(at(0), false),
-            Some(view::SPACE_FRAME_MS as u32)
+            Some(view::GLOW_FRAME_MS as u32)
         );
         assert_eq!(state.next_redraw(at(2498), false), Some(2));
         state.show_scene(Mode::Pop, now);
@@ -1573,6 +1643,7 @@ mod style_tests {
             Mode::Constellation,
             Mode::Pop,
             Mode::Orbit,
+            Mode::Aura,
         ] {
             state.show_scene(mode, now);
             assert_eq!(state.next_redraw(now, true), None);
@@ -1599,6 +1670,38 @@ mod style_tests {
             state.frame(now, false).appearance.font,
             view::LyricFont::PromptBlack
         );
+    }
+
+    #[test]
+    fn aura_stops_text_after_landing_and_snaps_on_seek() {
+        let mut state = State::new(8765, false);
+        state.mode = Mode::Aura;
+        state.online = Some(Timeline::new(
+            vec![Line::new(
+                0,
+                1000,
+                "one two".into(),
+                vec![(0, 500, "one".into()), (500, 1000, "two".into())],
+            )],
+            1000,
+        ));
+        state.clock.duration = 1000;
+        state.clock.rate = 1.;
+        let base = state.clock.anchor;
+        let at = |ms| base + std::time::Duration::from_millis(ms);
+        assert_eq!(state.next_redraw(at(0), false), Some(16));
+        assert_eq!(state.lyric_visual(at(190)).unwrap().line_motion, None);
+        assert_eq!(state.next_redraw(at(190), false), Some(10));
+        state.control(Action::Seek, Some(540));
+        assert_eq!(
+            state.lyric_visual(state.clock.anchor).unwrap().line_motion,
+            None
+        );
+        assert_eq!(state.next_redraw(state.clock.anchor, false), Some(20));
+        state.reduced = true;
+        state.control(Action::Seek, Some(0));
+        assert_eq!(state.next_redraw(state.clock.anchor, false), Some(500));
+        assert_eq!(state.background_interval(), None);
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub struct Playback {
 
 pub enum Event {
     Artwork(String, Vec<u8>),
+    Palette(String, (u32, u32)),
     Playback(Box<Playback>),
     Disconnected,
     Lyrics(String, Result<Timeline, &'static str>),
@@ -56,6 +57,7 @@ struct Command {
 pub struct Bridge {
     pub events: mpsc::Receiver<Event>,
     lookup: mpsc::Sender<String>,
+    palette: mpsc::Sender<String>,
     commands: mpsc::Sender<Command>,
     stopped: Arc<AtomicBool>,
     feed: JoinHandle<()>,
@@ -64,6 +66,7 @@ pub struct Bridge {
 impl Bridge {
     pub fn connect(port: u16, wake: fn()) -> Self {
         let (events, receiver) = mpsc::channel();
+        let (palette, palette_jobs) = mpsc::channel::<String>();
         let (lookup, lookup_jobs) = mpsc::channel::<String>();
         let (commands, control_jobs) = mpsc::channel::<Command>();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -158,6 +161,22 @@ impl Bridge {
             }
         });
 
+        let notify = events.clone();
+        thread::spawn(move || {
+            while let Ok(mut key) = palette_jobs.recv() {
+                for latest in palette_jobs.try_iter() {
+                    key = latest;
+                }
+                let path = format!("/media/lyrics/palette?track={}", encode(&key));
+                if let Ok(json) = request(port, &path, None, 8)
+                    && let Some(colors) = parse_palette(&json)
+                    && notify.send(Event::Palette(key, colors)).is_ok()
+                {
+                    wake();
+                }
+            }
+        });
+
         thread::spawn(move || {
             let mut token = None;
             while let Ok(command) = control_jobs.recv() {
@@ -174,10 +193,15 @@ impl Bridge {
         Self {
             events: receiver,
             lookup,
+            palette,
             commands,
             stopped,
             feed,
         }
+    }
+
+    pub fn palette(&self, key: &str) {
+        let _ = self.palette.send(key.to_owned());
     }
 
     pub fn lookup(&self, key: &str) {
@@ -436,6 +460,18 @@ fn playback(json: &Json) -> io::Result<Playback> {
     })
 }
 
+fn parse_palette(json: &Json) -> Option<(u32, u32)> {
+    let color = |key| {
+        let value = json.value().string(key);
+        let hex = value.strip_prefix('#')?;
+        if hex.len() != 6 {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    };
+    Some((color(c"accent")?, color(c"secondary")?))
+}
+
 fn lyrics(json: &Json) -> Result<Timeline, &'static str> {
     let json = json.value();
     match json.string(c"status").as_str() {
@@ -581,6 +617,16 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aura_palette_requires_two_rgb_colors() {
+        let colors = Json::parse(br##"{"accent":"#d8d8d8","secondary":"#929292"}"##).unwrap();
+        assert_eq!(parse_palette(&colors), Some((0xd8d8d8, 0x929292)));
+        assert_eq!(
+            parse_palette(&Json::parse(br#"{"status":"stale"}"#).unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn bridge_timing_uses_mpris_microseconds_and_lyric_milliseconds() {

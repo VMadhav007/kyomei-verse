@@ -233,8 +233,120 @@ impl SpaceCue {
     }
 }
 
+// PhoneDeck mobile/src/VoxelLyrics.tsx uses a single sorted list across line breaks.
+#[derive(Debug)]
+pub struct AuraToken {
+    pub at: f64,
+    pub text: String,
+    pub emphasis: bool,
+    pub grouped: bool,
+}
+
+impl AuraToken {
+    pub fn build(lines: &[Line]) -> Vec<Self> {
+        let mut tokens = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let mut valid = Vec::new();
+            let mut push = |at: u64, end: u64, text: &str| {
+                let text = text.trim();
+                let text = text.strip_suffix([',', '.', '!', '?']).unwrap_or(text);
+                if !text.is_empty() {
+                    valid.push((at as f64, end as f64, text.to_owned()));
+                }
+            };
+            if line.words.is_empty() {
+                push(line.start, line.end, &line.text);
+            } else {
+                for word in &line.words {
+                    push(word.at, word.end, &line.text[word.bytes.clone()]);
+                }
+            }
+            let mut j = 0;
+            while j < valid.len() {
+                let (at, end, word) = &valid[j];
+                let mut text = word.clone();
+                let mut next = j + 1;
+                while next < valid.len()
+                    && valid[next].0 - at < 140.
+                    && (next - j < 3 || valid[next].0 == *at)
+                {
+                    text.push(' ');
+                    text.push_str(&valid[next].2);
+                    next += 1;
+                }
+                let last = next == valid.len();
+                let grouped = next - j > 1;
+                tokens.push(Self {
+                    at: *at,
+                    text,
+                    grouped,
+                    emphasis: i % 2 == 0 && last,
+                });
+                if last && i % 2 == 1 && !grouped {
+                    let repeat = (at + (end - at) * 0.6)
+                        .max(line.end as f64 - 650.)
+                        .max(at + 140.);
+                    if line.end as f64 - repeat >= 140. {
+                        tokens.push(Self {
+                            at: repeat,
+                            text: format!("({word})"),
+                            grouped: false,
+                            emphasis: false,
+                        });
+                    }
+                }
+                j = next;
+            }
+        }
+        tokens.sort_by(|a, b| a.at.total_cmp(&b.at));
+        tokens
+    }
+
+    pub fn transition(tokens: &[Self], i: usize) -> f64 {
+        let gap = tokens
+            .get(i + 1)
+            .map_or(f64::INFINITY, |next| next.at - tokens[i].at);
+        if gap < 140. {
+            0.
+        } else {
+            (gap * 0.42).min(190.)
+        }
+    }
+
+    pub fn active(tokens: &[Self], position: u64) -> usize {
+        tokens.partition_point(|t| t.at <= position as f64)
+    }
+
+    pub fn motion(
+        tokens: &[Self],
+        count: usize,
+        position: u64,
+        reduced: bool,
+        snap: Option<u64>,
+    ) -> (f64, f64) {
+        if count == 0 {
+            return (-2., 0.);
+        }
+        let i = count - 1;
+        let duration = Self::transition(tokens, i);
+        if reduced || duration == 0. || snap.is_some_and(|p| Self::active(tokens, p) == count) {
+            return (i as f64, 0.);
+        }
+        let t = ((position as f64 - tokens[i].at) / duration).clamp(0., 1.);
+        (
+            i as f64 - (1. - t).powi(4),
+            if t == 1. {
+                0.
+            } else {
+                (std::f64::consts::PI * t).sin()
+            },
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct Timeline {
+    aura: std::sync::OnceLock<Vec<AuraToken>>,
     pub lines: Vec<Line>,
     pub duration: u64,
     space_cues: std::sync::OnceLock<Vec<SpaceCue>>,
@@ -248,10 +360,16 @@ impl Timeline {
             lines,
             duration,
             space_cues: Default::default(),
+            aura: Default::default(),
         }
     }
 
-    pub fn clear_space_cues(&mut self) {
+    pub fn aura_tokens(&self) -> &[AuraToken] {
+        self.aura.get_or_init(|| AuraToken::build(&self.lines))
+    }
+
+    pub fn clear_style_cues(&mut self) {
+        self.aura.take();
         self.space_cues.take();
     }
 
@@ -466,6 +584,64 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aura_matches_phonedeck_tokens_and_transitions() {
+        let tokens = AuraToken::build(&[
+            Line::new(
+                0,
+                1000,
+                "a b c d go!".into(),
+                vec![
+                    (0, 40, "a".into()),
+                    (40, 90, "b".into()),
+                    (90, 110, "c".into()),
+                    (110, 300, "d".into()),
+                    (300, 1000, "go!".into()),
+                ],
+            ),
+            Line::new(1000, 3000, "hello there?".into(), vec![]),
+            Line::new(
+                3000,
+                3500,
+                "a b c d".into(),
+                ["a", "b", "c", "d"].map(|w| (3000, 3500, w.into())).into(),
+            ),
+        ]);
+        // Expected values from buildTokens and transitionAt in VoxelLyrics.tsx.
+        let actual: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                (
+                    t.at,
+                    t.text.as_str(),
+                    t.emphasis,
+                    t.grouped,
+                    AuraToken::transition(&tokens, i),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (0., "a b c", false, true, 0.),
+                (110., "d", false, false, 79.8),
+                (300., "go", true, false, 190.),
+                (1000., "hello there", false, false, 190.),
+                (2350., "(hello there)", false, false, 190.),
+                (3000., "a b c d", true, true, 190.),
+            ]
+        );
+        assert_eq!(AuraToken::motion(&tokens, 1, 0, false, None), (0., 0.));
+        assert_eq!(
+            AuraToken::motion(&tokens, 3, 395, false, None),
+            (1.9375, 1.)
+        );
+        assert_eq!(AuraToken::motion(&tokens, 3, 395, true, None), (2., 0.));
+        assert_eq!(AuraToken::active(&tokens, 2349), 4);
+        assert_eq!(AuraToken::active(&tokens, 2350), 5);
+    }
     use std::time::Duration;
 
     #[test]

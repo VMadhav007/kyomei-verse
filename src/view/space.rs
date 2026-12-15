@@ -4,7 +4,7 @@ use super::{Canvas, Frame, LyricFont, Rect, Renderer, Surface, Timeline, Type, r
 // colour, while distance from the glass edge controls rim and diffuse spill.
 pub(super) struct Glow {
     surface: Surface,
-    phase: Option<u64>,
+    last_frame: Option<(u64, [u32; 3])>,
     grid: Vec<GlowPoint>,
 }
 
@@ -39,27 +39,36 @@ impl Glow {
     pub(super) fn new() -> Self {
         Self {
             surface: Surface::image(GLOW_WIDTH, GLOW_HEIGHT),
-            phase: None,
+            last_frame: None,
             grid: (0..GLOW_WIDTH * GLOW_HEIGHT).map(GlowPoint::new).collect(),
         }
     }
 
-    pub(super) fn frame(&mut self, accent: u32, phase: u64) -> &Surface {
-        if self.phase != Some(phase) {
-            self.render(accent, (phase * super::SPACE_FRAME_MS) as f64 / 1000.);
-            self.phase = Some(phase);
+    pub(super) fn space_colors(accent: u32) -> [u32; 3] {
+        [0xf459ff, mix(0xc4caff, accent, 0.12), 0xffe7db]
+    }
+
+    pub(super) fn album_colors((accent, secondary): (u32, u32)) -> [u32; 3] {
+        [accent, secondary, mix(accent, secondary, 0.5)]
+    }
+
+    pub(super) fn frame(&mut self, colors: [u32; 3], phase: u64) -> &Surface {
+        // A live palette can arrive after playback has stopped or while
+        // reduced motion keeps the phase at zero.
+        if self.last_frame != Some((phase, colors)) {
+            self.render(colors, (phase * super::GLOW_FRAME_MS) as f64 / 1000.);
+            self.last_frame = Some((phase, colors));
         }
         &self.surface
     }
 
-    fn render(&mut self, accent: u32, time: f64) {
+    fn render(&mut self, colors: [u32; 3], time: f64) {
         let surface = &self.surface;
-        let cool = mix(0xc4caff, accent, 0.12);
         let phase = time * 0.455 - 1.25 + 0.08 * (time * 0.85).sin();
         let lights = [
-            (phase, 0xf459ff, 5.9),
-            (phase + 2.18 + 0.22 * (time * 0.6).sin(), cool, 6.8),
-            (phase + 3.59 + 0.25 * (time * 0.48).cos(), 0xffe7db, 7.5),
+            (phase, colors[0], 5.9),
+            (phase + 2.18 + 0.22 * (time * 0.6).sin(), colors[1], 6.8),
+            (phase + 3.59 + 0.25 * (time * 0.48).cos(), colors[2], 7.5),
         ];
         let lights = lights.map(|(angle, color, focus)| {
             let (sin, cos) = angle.sin_cos();
@@ -453,6 +462,27 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::timeline::Line;
+
+    #[test]
+    fn aura_refreshes_the_glow_when_a_palette_arrives_while_paused() {
+        let mut glow = Glow::new();
+        let mut render = |color, phase| {
+            let surface = glow.frame(Glow::album_colors((color, color)), phase);
+            unsafe {
+                super::super::cairo_surface_flush(surface.0);
+                let data = super::super::cairo_image_surface_get_data(surface.0).cast::<u32>();
+                assert!(!data.is_null());
+                std::slice::from_raw_parts(data, (GLOW_WIDTH * GLOW_HEIGHT) as usize).to_vec()
+            }
+        };
+        let red = render(0xff0000, 0);
+        let blue = render(0x0000ff, 0);
+        assert!(red.iter().any(|p| (p >> 16 & 255) > 150));
+        assert!(blue.iter().all(|p| (p >> 16 & 255) < 5));
+        assert!(blue.iter().any(|p| (p & 255) > 150));
+        assert!(blue != render(0x0000ff, 25));
+        assert!(blue == render(0x0000ff, 0));
+    }
 
     #[test]
     fn short_break_keeps_the_next_word_in_flight() {

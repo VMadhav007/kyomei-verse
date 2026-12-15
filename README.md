@@ -31,9 +31,11 @@ Live mode uses the original artwork URL provided by the playback feed or the des
 
 ## Kinetic modes
 
-Use the top tabs to switch directly between **Cover**, **Poster**, **Constellation**, **Space**, **Pop** and **Orbit**. The folder opens local lyrics. The sliders open background and font settings. The window controls are on the right. In Cover, click the artwork to enter Constellation. Click the thumbnail to return. Drag the timeline to preview a timestamp and release to seek.
+Use the top tabs to switch directly between **Cover**, **Poster**, **Constellation**, **Space**, **Pop**, **Orbit** and **Aura**. The folder opens local lyrics. The sliders open background and font settings. The window controls are on the right. In Cover, click the artwork to enter Constellation. Click the thumbnail to return. Drag the timeline to preview a timestamp and release to seek.
 
-The default **Album color** background follows the artwork. Choose **Liquid glass** for a lightly softened, full-window album cover with moving glass refraction, **Full artwork** for a sharp cover background, or **Midnight** for a dark background. Launch with `--constellation` to open timed lyrics directly.
+The default **Album color** background follows the artwork. Choose **Liquid glass** for moving patches of frost that reveal the album cover, with curved reflections and a traveling edge glow, **Full artwork** for a sharp cover background, or **Midnight** for a dark background. Launch with `--constellation` to open timed lyrics directly. In fullscreen, Constellation hides the controls when idle. Move the pointer to the bottom edge to bring them back. Full artwork and Liquid glass fit the entire cover in fullscreen and soften the surrounding edges.
+
+Choose **Aura** or launch with `--aura` for PhoneDeck’s mobile lyric animation. Short cues share a slot, alternating line endings get a peach highlight or a parenthesized echo, and individual letters bend and bounce into place. Aura uses Space’s near-black background and moving edge glow. PhoneDeck’s artwork palette colors both the glow and the lyrics. Without a palette, Aura uses the phone’s red and gold defaults. The default typeface is BBH Hegarty, included under the [SIL Open Font License](assets/BBHHegarty-OFL.txt). Keep the assets directory beside the executable if you move it outside the checkout.
 
 Choose **Orbit** or launch with `--orbit` for violet nebulae, crossing neon ships and lyrics that pull back as the next words arrive. The wallpaper is generated locally and cached while Orbit is open. Animation runs at about 30 frames per second at normal speed, with extra updates at lyric cues. Pausing stops animation. Use `--reduce-motion` to keep the ships stationary and update the words only on their cues.
 
@@ -69,7 +71,7 @@ Dirty Stain and Prompt Black use fonts installed on your system. Install the cor
 
 Auxora uses system GTK, Cairo and Pango and builds without third-party Cargo dependencies. It defaults to the Cairo renderer to reduce memory use and honors an existing `GSK_RENDERER` setting. It caches shaped text and artwork, and redraws the lyrics and progress independently. Playback position advances on a monotonic clock. Only the active style schedules animation. Style changes release the previous style’s textures, layouts and effects. Scaled lyrics reuse vector outlines, which keeps text sharp without storing a separate bitmap for each size.
 
-At normal playback speed, Space updates at 25 fps, Liquid glass at 20 fps and other lyric animations at about 30 fps. Word cues can wake the renderer between frames. Pop, Poster and Constellation stop animating settled text. The clock updates at minute boundaries only in Constellation. Pausing or minimizing stops playback animation. Use `--reduce-motion` for static backgrounds and cue-driven lyric updates.
+At normal playback speed, Aura transitions update about every 16 ms, Space and Aura’s edge glow at 25 fps, Liquid glass at about 24 fps and other lyric animations at about 30 fps. Liquid glass caches the cover at window resolution and animates a separate translucent layer. Word cues can wake the renderer between frames. Aura, Pop, Poster and Constellation stop animating settled text. Pausing stops the lyrics and background motion. Use `--reduce-motion` for static backgrounds and cue-driven lyric updates.
 
 Live mode uses PhoneDeck’s long-poll feed and fetches lyrics when the track changes.
 

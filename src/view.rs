@@ -77,6 +77,7 @@ const SURFACE: Color = rgb(0x101110);
 const FOCUS: Color = rgb(0xd1ff58);
 const ACCENT: Color = rgb(0xd1ff58);
 const COVER_SIZE: i32 = 1024;
+const CAIRO_FILTER_GOOD: i32 = 1;
 const CAIRO_FILTER_BEST: i32 = 2;
 const CAIRO_FILTER_BILINEAR: i32 = 4;
 
@@ -88,9 +89,10 @@ mod pop;
 mod poster;
 pub(crate) use pop::pop_windows;
 pub(crate) use poster::poster_accent_ms;
+mod aura;
 mod space;
 pub(crate) use liquid::FRAME_MS as LIQUID_FRAME_MS;
-pub(crate) const SPACE_FRAME_MS: u64 = 40;
+pub(crate) const GLOW_FRAME_MS: u64 = 40;
 use liquid::LiquidBackdrop;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -102,6 +104,7 @@ pub enum Mode {
     Poster,
     Pop,
     Orbit,
+    Aura,
 }
 
 impl Mode {
@@ -110,12 +113,13 @@ impl Mode {
             Self::Sleeve => Some(0),
             Self::Constellation => Some(1),
             Self::Poster => Some(2),
-            Self::Space | Self::Orbit | Self::Pop => None,
+            Self::Space | Self::Orbit | Self::Aura | Self::Pop => None,
         }
     }
     pub fn frame_ms(self) -> u64 {
         match self {
-            Self::Space => SPACE_FRAME_MS,
+            Self::Space => GLOW_FRAME_MS,
+            Self::Aura => 16,
             _ => 33,
         }
     }
@@ -123,7 +127,7 @@ impl Mode {
     pub fn immersive(self) -> bool {
         matches!(
             self,
-            Self::Constellation | Self::Space | Self::Poster | Self::Pop | Self::Orbit
+            Self::Constellation | Self::Space | Self::Poster | Self::Pop | Self::Orbit | Self::Aura
         )
     }
 }
@@ -155,6 +159,7 @@ pub fn register_lyric_fonts() {
     let executable = std::env::current_exe().ok();
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
     for file in [
+        "assets/BBHHegarty-Regular.ttf",
         "newyork/NewYork PERSONAL USE.otf",
         "gloock/Gloock-Regular.ttf",
     ] {
@@ -218,6 +223,7 @@ pub enum Action {
     Poster,
     Pop,
     Orbit,
+    Aura,
     Fullscreen,
     Minimize,
     Close,
@@ -273,7 +279,7 @@ const FOOTER_HEIGHT: f64 = 83.;
 pub struct Geometry {
     stage: Rect,
     footer: Rect,
-    controls: [(Action, Rect); 16],
+    controls: [(Action, Rect); 17],
     menu: Option<Rect>,
 }
 
@@ -290,7 +296,7 @@ impl Geometry {
         );
         let left = inset;
         let seek_width = width - 2. * left - 365.;
-        let nav = (width * 0.5 - 210.).min(width - inset - 633.).max(62.);
+        let nav = (width * 0.5 - 224.).min(width - inset - 661.).max(62.);
         let menu = menu_open.then(|| {
             let rows: usize = MENU_GROUPS.iter().map(|(_, options)| options.len()).sum();
             Rect::new(
@@ -310,12 +316,13 @@ impl Geometry {
         );
         let right = width - inset;
         let controls = [
-            (Action::Sleeve, Rect::new(nav, 8., 60., 40.)),
-            (Action::Poster, Rect::new(nav + 60., 8., 67., 40.)),
-            (Action::Constellation, Rect::new(nav + 127., 8., 112., 40.)),
-            (Action::Space, Rect::new(nav + 239., 8., 63., 40.)),
-            (Action::Pop, Rect::new(nav + 302., 8., 56., 40.)),
-            (Action::Orbit, Rect::new(nav + 358., 8., 62., 40.)),
+            (Action::Sleeve, Rect::new(nav, 8., 55., 40.)),
+            (Action::Poster, Rect::new(nav + 55., 8., 60., 40.)),
+            (Action::Constellation, Rect::new(nav + 115., 8., 110., 40.)),
+            (Action::Space, Rect::new(nav + 225., 8., 58., 40.)),
+            (Action::Pop, Rect::new(nav + 283., 8., 48., 40.)),
+            (Action::Orbit, Rect::new(nav + 331., 8., 56., 40.)),
+            (Action::Aura, Rect::new(nav + 387., 8., 61., 40.)),
             (Action::Open, Rect::new(right - 205., 10., 38., 36.)),
             (Action::Menu, Rect::new(right - 166., 10., 38., 36.)),
             (Action::Minimize, Rect::new(right - 110., 10., 36., 36.)),
@@ -489,6 +496,8 @@ pub struct Frame<'a> {
     pub next: bool,
     pub seek: bool,
     pub reduced: bool,
+    pub snap_position: Option<u64>,
+    pub palette: (u32, u32),
 }
 
 struct Canvas(Handle);
@@ -757,13 +766,14 @@ impl Drop for Surface {
 pub struct Renderer {
     context: Handle,
     active_mode: Option<Mode>,
+    fullscreen: bool,
     layouts: BTreeMap<Style, BTreeMap<String, Layout>>,
     size: (i32, i32),
     artwork: std::cell::OnceCell<Surface>,
     sleeve_texture: Option<(i32, Surface)>,
     wallpaper: Option<(Background, bool, Surface)>,
     poster_cache: Option<poster::Poster>,
-    space_wallpaper: Option<space::Glow>,
+    edge_glow: Option<space::Glow>,
     nebula: Option<(Surface, Surface)>,
     shutter: Option<Surface>,
     frost: Option<LiquidBackdrop>,
@@ -778,13 +788,14 @@ impl Renderer {
         Self {
             context,
             active_mode: None,
+            fullscreen: false,
             layouts: BTreeMap::new(),
             size: (0, 0),
             artwork: Default::default(),
             sleeve_texture: None,
             wallpaper: None,
             poster_cache: None,
-            space_wallpaper: None,
+            edge_glow: None,
             nebula: None,
             shutter: None,
             cover: None,
@@ -813,6 +824,7 @@ impl Renderer {
         }
         if !layouts.contains_key(text) {
             let face = match style.face {
+                10 => c"BBH Hegarty,Inter,Sans",
                 7 => c"DejaVu Sans Mono,monospace",
                 9 => c"Prompt,Inter,DejaVu Sans,Sans Heavy",
                 8 => c"Inter,DejaVu Sans,Sans Bold",
@@ -922,7 +934,7 @@ impl Renderer {
             self.active_mode = Some(f.mode);
             self.layouts.clear();
             self.poster_cache = None;
-            self.space_wallpaper = None;
+            self.edge_glow = None;
             self.shutter = None;
             self.nebula = None;
             self.liquid_art = None;
@@ -930,12 +942,17 @@ impl Renderer {
             self.frost = None;
             self.sleeve_texture = None;
         }
+        if self.fullscreen != f.fullscreen {
+            self.fullscreen = f.fullscreen;
+            self.wallpaper = None;
+            self.liquid_art = None;
+        }
         if self.size != (width, height) {
             self.layouts.clear();
             self.frost = None;
             self.liquid_art = None;
             self.wallpaper = None;
-            self.space_wallpaper = None;
+            self.edge_glow = None;
             self.shutter = None;
             self.size = (width, height);
         }
@@ -965,7 +982,7 @@ impl Renderer {
             }
             if matches!(layer, MotionLayer::Lyrics)
                 && f.mode != Mode::Space
-                && !(matches!(f.mode, Mode::Pop | Mode::Orbit)
+                && !(matches!(f.mode, Mode::Pop | Mode::Orbit | Mode::Aura)
                     && f.fullscreen
                     && f.dock_visibility == 0.)
             {
@@ -1019,7 +1036,7 @@ impl Renderer {
             self.invalidate_cover();
         }
         let (w, h) = (f64::from(width), f64::from(height));
-        if matches!(f.mode, Mode::Space | Mode::Pop | Mode::Orbit)
+        if matches!(f.mode, Mode::Space | Mode::Pop | Mode::Orbit | Mode::Aura)
             || f.appearance.background != Background::Liquid
         {
             self.liquid_art = None;
@@ -1043,17 +1060,22 @@ impl Renderer {
             self.wallpaper = None;
             c.source(pop::BLUE);
             c.paint();
-        } else if f.mode == Mode::Space {
+        } else if matches!(f.mode, Mode::Space | Mode::Aura) {
             let phase = if f.reduced {
                 0
             } else {
-                f.position / SPACE_FRAME_MS
+                f.position / GLOW_FRAME_MS
             };
             let (gw, gh) = (space::GLOW_WIDTH, space::GLOW_HEIGHT);
+            let colors = if f.mode == Mode::Aura {
+                space::Glow::album_colors(f.palette)
+            } else {
+                space::Glow::space_colors(accent)
+            };
             let wallpaper = self
-                .space_wallpaper
+                .edge_glow
                 .get_or_insert_with(space::Glow::new)
-                .frame(accent, phase);
+                .frame(colors, phase);
             c.saved(|| unsafe {
                 cairo_scale(c.0, w / f64::from(gw), h / f64::from(gh));
                 cairo_set_source_surface(c.0, wallpaper.0, 0., 0.);
@@ -1067,11 +1089,17 @@ impl Renderer {
             let phase = if f.reduced { 0 } else { f.position };
             if self.liquid_art.is_none() {
                 self.liquid_art = Some(liquid::LiquidArt::new(w, h, |canvas, w, h| {
-                    self.paint_cover(canvas, w, h)
+                    self.paint_background_cover(canvas, w, h)
                 }));
             }
             if let Some(art) = &mut self.liquid_art {
                 art.paint(c, w, h, phase);
+                let top = if f.fullscreen && f.dock_visibility == 0. && f.scene_progress == 1. {
+                    0.
+                } else {
+                    TITLE_BAR_HEIGHT
+                };
+                art.rim(c, Rect::new(0., top, w, g.footer.y.min(h) - top), phase);
             }
         } else {
             self.paint_wallpaper(
@@ -1088,7 +1116,7 @@ impl Renderer {
         if f.mode == Mode::Space && f.fullscreen && f.scene_progress > 0. {
             self.draw_space_stage(c, w, h, f);
         }
-        if matches!(f.mode, Mode::Space | Mode::Poster | Mode::Pop | Mode::Orbit)
+        if f.mode.immersive()
             && f.fullscreen
             && f.dock_visibility == 0.
             && f.scene_progress == 1.
@@ -1099,26 +1127,31 @@ impl Renderer {
             return;
         }
         self.control(c, &g, f, Action::Artwork, |renderer, art| {
-            // Decode the visible sleeve at a bounded resolution, once per
-            // size class. An immersive thumbnail needs only a small texture.
+            // Use an exact thumbnail and reuse the large sleeve across small resizes.
             let (size, texture) = if matches!(renderer.cover, Some((_, Some(_)))) {
                 let side = if f.scene_progress == 1. {
-                    128
+                    art.w.round() as i32
                 } else {
                     ((w * 0.39)
                         .min((h - TITLE_BAR_HEIGHT - FOOTER_HEIGHT) * 0.76)
                         .ceil() as u32)
-                        .clamp(256, 1024)
                         .div_ceil(128) as i32
                         * 128
                 };
                 if renderer
                     .sleeve_texture
                     .as_ref()
-                    .is_none_or(|(cached, _)| *cached < side)
+                    .is_none_or(|(cached, _)| *cached != side)
                 {
                     let texture = Surface::image(side, side);
-                    texture.draw(|canvas| renderer.paint_cover(canvas, side as f64, side as f64));
+                    texture.draw(|canvas| {
+                        renderer.paint_cover_filtered(
+                            canvas,
+                            side as f64,
+                            side as f64,
+                            CAIRO_FILTER_GOOD,
+                        )
+                    });
                     renderer.sleeve_texture = Some((side, texture));
                 }
                 let (side, texture) = renderer.sleeve_texture.as_ref().unwrap();
@@ -1206,7 +1239,7 @@ impl Renderer {
                         canvas.source(rgba(accent, 0.025));
                     }
                     Background::Artwork => {
-                        canvas.saved(|| self.paint_cover(canvas, w, h));
+                        canvas.saved(|| self.paint_background_cover(canvas, w, h));
                         canvas.linear(
                             (0., 0.),
                             (0., h),
@@ -1236,7 +1269,7 @@ impl Renderer {
         self.liquid_art = None;
         self.sleeve_texture = None;
         self.wallpaper = None;
-        self.space_wallpaper = None;
+        self.edge_glow = None;
     }
 
     fn fallback_art(&self) -> &Surface {
@@ -1252,21 +1285,98 @@ impl Renderer {
     }
 
     fn paint_cover(&self, c: &Canvas, w: f64, h: f64) {
+        self.paint_cover_filtered(c, w, h, CAIRO_FILTER_BEST);
+    }
+
+    // Compose once per cover/size, before the wallpaper or glass layer is cached.
+    fn paint_background_cover(&self, c: &Canvas, w: f64, h: f64) {
+        if !self.fullscreen {
+            self.paint_cover_filtered(c, w, h, CAIRO_FILTER_BILINEAR);
+            return;
+        }
+        let (iw, ih) = self.cover_dimensions();
+        let scale = (w / iw).min(h / ih);
+        let (aw, ah) = (iw * scale, ih * scale);
+        let (x, y) = ((w - aw) / 2., (h - ah) / 2.);
+        if x.max(y) < 1. {
+            self.paint_cover_filtered(c, w, h, CAIRO_FILTER_BILINEAR);
+            return;
+        }
+        // The side fill needs only broad colors. Feather the join along the
+        // short axis of the artwork, leaving the center at display resolution.
+        let fill = Surface::image(32, 32);
+        self.set_cover_source(c);
+        // Reuse the same pixbuf conversion for the soft edges and sharp center.
+        let source = unsafe { cairo_get_source(c.0) };
+        fill.draw(|g| unsafe {
+            cairo_scale(g.0, 32. / iw, 32. / ih);
+            cairo_set_source(g.0, source);
+            cairo_pattern_set_filter(source, CAIRO_FILTER_BILINEAR);
+            g.paint();
+        });
+        fill.blur(32, 32);
+        fill.blur(32, 32);
+        c.saved(|| unsafe {
+            cairo_scale(c.0, w / 32., h / 32.);
+            cairo_set_source_surface(c.0, fill.0, 0., 0.);
+            cairo_pattern_set_extend(cairo_get_source(c.0), 3);
+            cairo_pattern_set_filter(cairo_get_source(c.0), CAIRO_FILTER_BILINEAR);
+            c.paint();
+        });
+        c.saved(|| unsafe {
+            cairo_translate(c.0, x, y);
+            cairo_scale(c.0, scale, scale);
+            cairo_rectangle(c.0, 0., 0., iw, ih);
+            cairo_clip(c.0);
+            cairo_set_source(c.0, source);
+            cairo_pattern_set_extend(source, 3);
+            let (dx, dy) = if x > y { (iw, 0.) } else { (0., ih) };
+            let mask = cairo_pattern_create_linear(0., 0., dx, dy);
+            for (offset, alpha) in [
+                (0., 0.),
+                (0.04, 0.5),
+                (0.11, 1.),
+                (0.89, 1.),
+                (0.96, 0.5),
+                (1., 0.),
+            ] {
+                cairo_pattern_add_color_stop_rgba(mask, offset, 0., 0., 0., alpha);
+            }
+            cairo_mask(c.0, mask);
+            cairo_pattern_destroy(mask);
+        });
+    }
+
+    fn set_cover_source(&self, c: &Canvas) {
         unsafe {
             if let Some((_, Some(cover))) = &self.cover {
-                let iw = f64::from(gdk_pixbuf_get_width(cover.0));
-                let ih = f64::from(gdk_pixbuf_get_height(cover.0));
-                let scale = (w / iw).max(h / ih);
-                cairo_translate(c.0, (w - iw * scale) / 2., (h - ih * scale) / 2.);
-                cairo_scale(c.0, scale, scale);
                 gdk_cairo_set_source_pixbuf(c.0, cover.0, 0., 0.);
             } else {
-                let scale = w.max(h) / f64::from(COVER_SIZE);
-                cairo_translate(c.0, (w - w.max(h)) / 2., (h - w.max(h)) / 2.);
-                cairo_scale(c.0, scale, scale);
                 cairo_set_source_surface(c.0, self.fallback_art().0, 0., 0.);
             }
-            cairo_pattern_set_filter(cairo_get_source(c.0), CAIRO_FILTER_BEST);
+        }
+    }
+
+    fn cover_dimensions(&self) -> (f64, f64) {
+        match &self.cover {
+            Some((_, Some(cover))) => unsafe {
+                (
+                    f64::from(gdk_pixbuf_get_width(cover.0)),
+                    f64::from(gdk_pixbuf_get_height(cover.0)),
+                )
+            },
+            _ => (f64::from(COVER_SIZE), f64::from(COVER_SIZE)),
+        }
+    }
+
+    fn paint_cover_filtered(&self, c: &Canvas, w: f64, h: f64, filter: i32) {
+        let (iw, ih) = self.cover_dimensions();
+        let scale = (w / iw).max(h / ih);
+        unsafe {
+            cairo_translate(c.0, (w - iw * scale) / 2., (h - ih * scale) / 2.);
+            cairo_scale(c.0, scale, scale);
+            self.set_cover_source(c);
+            cairo_pattern_set_filter(cairo_get_source(c.0), filter);
             cairo_paint(c.0);
         }
     }
@@ -1376,6 +1486,7 @@ impl Renderer {
             (Action::Space, "Space", f.mode == Mode::Space),
             (Action::Pop, "Pop", f.mode == Mode::Pop),
             (Action::Orbit, "Orbit", f.mode == Mode::Orbit),
+            (Action::Aura, "Aura", f.mode == Mode::Aura),
         ] {
             self.control(c, g, f, action, |renderer, rect| {
                 let color = if selected {
@@ -1482,24 +1593,6 @@ impl Renderer {
         }
     }
 
-    fn clock(&mut self, c: &Canvas, rect: Rect) {
-        unsafe {
-            let now = g_date_time_new_now_local();
-            if now.is_null() {
-                return;
-            }
-            for (fmt, y, size) in [(c"%a %e %b", rect.y + 8., 15), (c"%H:%M", rect.y + 50., 61)] {
-                let value = g_date_time_format(now, fmt.as_ptr());
-                if !value.is_null() {
-                    let text = CStr::from_ptr(value).to_string_lossy();
-                    self.centered(c, &text, rect.mid(), y, Type::new(7, size, WHITE));
-                    g_free(value.cast());
-                }
-            }
-            g_date_time_unref(now);
-        }
-    }
-
     fn draw_space_stage(&mut self, c: &Canvas, w: f64, h: f64, f: &Frame<'_>) {
         c.saved(|| {
             c.clip(Rect::new(0., 0., w, h - FOOTER_HEIGHT * f.dock_visibility));
@@ -1518,7 +1611,8 @@ impl Renderer {
         if f.mode == Mode::Sleeve {
             return;
         }
-        if matches!(f.mode, Mode::Pop | Mode::Orbit) && (trail || f.timeline.is_some()) {
+        if matches!(f.mode, Mode::Pop | Mode::Orbit | Mode::Aura) && (trail || f.timeline.is_some())
+        {
             if !trail && f.scene_progress > 0. {
                 let area = if f.fullscreen && f.dock_visibility == 0. {
                     Rect::new(0., 0., rect.w, window_height)
@@ -1527,6 +1621,8 @@ impl Renderer {
                 };
                 if f.mode == Mode::Orbit {
                     self.orbit(c, area, f);
+                } else if f.mode == Mode::Aura {
+                    self.aura(c, area, f);
                 } else {
                     self.pop(c, area, f);
                 }
@@ -1547,18 +1643,6 @@ impl Renderer {
                 return;
             }
         }
-        if trail && f.scene_progress > 0. && f.mode != Mode::Space {
-            if f.scene_progress < 1. {
-                unsafe { cairo_push_group(c.0) };
-            }
-            self.clock(c, rect);
-            if f.scene_progress < 1. {
-                unsafe {
-                    cairo_pop_group_to_source(c.0);
-                    cairo_paint_with_alpha(c.0, f.scene_progress);
-                }
-            }
-        }
         if trail && (f.scene_progress <= 0. || f.timeline.is_none() || f.mode == Mode::Space) {
             return;
         }
@@ -1572,7 +1656,7 @@ impl Renderer {
             (rect.w - 64.).min(980.)
         };
         let x = rect.mid() - width / 2.;
-        let mut top = rect.y + 86.;
+        let mut top = rect.y + 16.;
         let mut bottom = rect.bottom() - 16.;
         if immersive {
             top = top.max(window_height * 0.15);
@@ -1851,6 +1935,7 @@ mod player_tests {
             Mode::Poster,
             Mode::Space,
             Mode::Orbit,
+            Mode::Aura,
             Mode::Pop,
             Mode::Sleeve,
         ] {
@@ -1862,12 +1947,103 @@ mod player_tests {
                 renderer.draw_chrome(c.0, 740, 540, &f);
                 renderer.draw_motion(c.0, 740, 540, &f, MotionLayer::Lyrics);
             });
-            assert_eq!(renderer.space_wallpaper.is_some(), mode == Mode::Space);
+            assert_eq!(
+                renderer.edge_glow.is_some(),
+                matches!(mode, Mode::Space | Mode::Aura)
+            );
             assert_eq!(renderer.shutter.is_some(), mode == Mode::Space);
             assert_eq!(renderer.nebula.is_some(), mode == Mode::Orbit);
             assert_eq!(renderer.poster_cache.is_some(), mode == Mode::Poster);
             assert_eq!(renderer.liquid_art.is_some(), mode == Mode::Poster);
             assert_eq!(renderer.wallpaper.is_some(), mode == Mode::Sleeve);
+        }
+    }
+
+    #[test]
+    fn aura_renders_motion_and_a_static_reduced_frame() {
+        let mut renderer = Renderer::new();
+        let mut state = crate::State::new(8765, false);
+        state.mode = Mode::Aura;
+        state.scene_from = 1.;
+        state.online = Some(Timeline::demo());
+        let mut frame = state.frame(state.clock.anchor, true);
+        frame.dock_visibility = 0.;
+        let mut render = |position, reduced| {
+            frame.position = position;
+            frame.reduced = reduced;
+            let surface = Surface::image(740, 540);
+            surface.draw(|c| renderer.draw_motion(c.0, 740, 540, &frame, MotionLayer::Lyrics));
+            unsafe {
+                cairo_surface_flush(surface.0);
+                let bytes = cairo_image_surface_get_stride(surface.0) as usize * 540;
+                std::slice::from_raw_parts(cairo_image_surface_get_data(surface.0), bytes).to_vec()
+            }
+        };
+        let mid = render(715, false);
+        assert!(mid.iter().any(|&v| v > 0));
+        assert!(mid != render(900, false));
+        assert!(render(715, true) == render(900, true));
+    }
+
+    #[test]
+    fn constellation_has_no_clock_before_the_first_cue() {
+        let mut state = crate::State::new(8765, true);
+        state.mode = Mode::Constellation;
+        state.scene_from = 1.;
+        state.online = Some(Timeline::new(
+            vec![crate::timeline::Line::new(
+                1000,
+                2000,
+                "later".into(),
+                vec![],
+            )],
+            2000,
+        ));
+        let mut renderer = Renderer::new();
+        let screen = Surface::image(740, 540);
+        for fullscreen in [false, true] {
+            let frame = state.frame(state.clock.anchor, fullscreen);
+            screen.draw(|c| renderer.draw_motion(c.0, 740, 540, &frame, MotionLayer::Trail));
+            unsafe {
+                cairo_surface_flush(screen.0);
+                let pixels = cairo_image_surface_get_data(screen.0).cast::<u32>();
+                assert!(!pixels.is_null());
+                assert!(
+                    std::slice::from_raw_parts(pixels, 740 * 540)
+                        .iter()
+                        .all(|p| *p == 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_art_keeps_top_and_bottom_and_reuses_wallpaper() {
+        let mut state = crate::State::new(8765, true);
+        state.mode = Mode::Constellation;
+        state.scene_from = 1.;
+        state.appearance.background = Background::Artwork;
+        let mut frame = state.frame(state.clock.anchor, true);
+        frame.dock_visibility = 0.;
+        frame.artwork = Some((
+            "bands",
+            b"P6\n1 3\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff",
+        ));
+        let mut renderer = Renderer::new();
+        let screen = Surface::image(960, 540);
+        screen.draw(|c| renderer.draw_chrome(c.0, 960, 540, &frame));
+        assert!(renderer.sleeve_texture.is_none());
+        let cached = renderer.wallpaper.as_ref().unwrap().2.0;
+        frame.position = 500;
+        screen.draw(|c| renderer.draw_chrome(c.0, 960, 540, &frame));
+        assert_eq!(cached, renderer.wallpaper.as_ref().unwrap().2.0);
+        unsafe {
+            cairo_surface_flush(screen.0);
+            let data = cairo_image_surface_get_data(screen.0).cast::<u32>();
+            assert!(!data.is_null());
+            let top = *data.add(30 * 960 + 480);
+            let bottom = *data.add(510 * 960 + 480);
+            assert!((top >> 16 & 255) > 80 && (bottom & 255) > 40);
         }
     }
 
@@ -1980,7 +2156,7 @@ mod player_tests {
     fn top_bar_targets_are_separate_and_thumbnail_clears_lyrics() {
         for w in [740, 899, 900, 1160, 1920] {
             let g = Geometry::new(w, 540, false).with_scene(1.);
-            for (action, rect) in g.controls.iter().take(11) {
+            for (action, rect) in g.controls.iter().take(12) {
                 assert_eq!(g.hit(rect.x + 1., rect.y + 1.), Some(*action));
                 assert_eq!(g.hit(rect.right() - 1., rect.bottom() - 1.), Some(*action));
             }

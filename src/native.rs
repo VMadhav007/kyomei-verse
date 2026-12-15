@@ -125,9 +125,6 @@ unsafe extern "C" {
     pub fn g_timeout_add(interval: c_uint, callback: SourceFn, data: Handle) -> c_uint;
     pub fn g_idle_add(callback: SourceFn, data: Handle) -> c_uint;
     pub fn g_source_remove(tag: c_uint) -> c_int;
-    pub fn g_date_time_new_now_local() -> Handle;
-    pub fn g_date_time_format(time: Handle, fmt: *const c_char) -> *mut c_char;
-    pub fn g_date_time_unref(time: Handle);
     pub fn g_free(ptr: Handle);
 }
 
@@ -147,6 +144,7 @@ unsafe extern "C" {
     pub fn cairo_restore(cr: Handle);
     pub fn cairo_set_source_rgba(cr: Handle, r: f64, g: f64, b: f64, a: f64);
     pub fn cairo_set_source_surface(cr: Handle, surface: Handle, x: f64, y: f64);
+    pub fn cairo_mask(cr: Handle, pattern: Handle);
     pub fn cairo_mask_surface(cr: Handle, surface: Handle, x: f64, y: f64);
     pub fn cairo_set_source(cr: Handle, pattern: Handle);
     pub fn cairo_get_source(cr: Handle) -> Handle;
