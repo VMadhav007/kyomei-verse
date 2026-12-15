@@ -203,7 +203,7 @@ impl State {
     }
 
     fn request_palette(&self) {
-        if self.mode == Mode::Aura
+        if self.mode.aura_background(self.appearance.background)
             && self.palette.is_none()
             && self.selected_timeline().is_some()
             && let (Some(bridge), Some(playback)) = (&self.bridge, &self.playback)
@@ -456,6 +456,8 @@ impl State {
         self.mode = mode;
         if mode == Mode::Aura {
             self.snap_position = Some(self.position(now));
+        }
+        if mode.aura_background(self.appearance.background) {
             self.request_palette();
         }
         if returning {
@@ -552,7 +554,7 @@ impl State {
         if self.reduced {
             return None;
         }
-        if matches!(self.mode, Mode::Space | Mode::Aura) {
+        if self.mode == Mode::Space || self.mode.aura_background(self.appearance.background) {
             return Some(view::GLOW_FRAME_MS);
         }
         (self.mode.background_slot().is_some() && self.appearance.background == Background::Liquid)
@@ -939,7 +941,12 @@ impl App {
                 self.state.show_scene(Mode::Space, Instant::now());
                 self.state.appearance.menu_open = false;
             }
-            Action::Background(choice) => self.state.appearance.background = choice,
+            Action::Background(choice) => {
+                self.state.appearance.background = choice;
+                if self.state.mode == Mode::Constellation {
+                    self.state.request_palette();
+                }
+            }
             Action::Font(choice) => self.state.appearance.font = choice,
             Action::Artwork => {
                 let mode = if self.state.mode.immersive() {
@@ -1618,9 +1625,11 @@ mod style_tests {
         state.show_scene(Mode::Poster, now);
         assert_eq!(state.background_interval(), Some(view::LIQUID_FRAME_MS));
         state.show_scene(Mode::Constellation, now);
+        assert_eq!(state.background_interval(), Some(view::GLOW_FRAME_MS));
+        assert_eq!(state.next_redraw(at(500), false), Some(20));
+        state.appearance.background = Background::Midnight;
         assert_eq!(state.background_interval(), None);
         assert_eq!(state.next_redraw(at(500), false), Some(1000));
-        state.appearance.background = Background::Midnight;
         state.show_scene(Mode::Space, now);
         assert_eq!(
             state.next_redraw(at(0), false),

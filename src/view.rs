@@ -116,6 +116,10 @@ impl Mode {
             Self::Space | Self::Orbit | Self::Aura | Self::Pop => None,
         }
     }
+    pub fn aura_background(self, background: Background) -> bool {
+        self == Self::Aura || (self == Self::Constellation && background == Background::Album)
+    }
+
     pub fn frame_ms(self) -> u64 {
         match self {
             Self::Space => GLOW_FRAME_MS,
@@ -1060,14 +1064,14 @@ impl Renderer {
             self.wallpaper = None;
             c.source(pop::BLUE);
             c.paint();
-        } else if matches!(f.mode, Mode::Space | Mode::Aura) {
+        } else if f.mode == Mode::Space || f.mode.aura_background(f.appearance.background) {
             let phase = if f.reduced {
                 0
             } else {
                 f.position / GLOW_FRAME_MS
             };
             let (gw, gh) = (space::GLOW_WIDTH, space::GLOW_HEIGHT);
-            let colors = if f.mode == Mode::Aura {
+            let colors = if f.mode != Mode::Space {
                 space::Glow::album_colors(f.palette)
             } else {
                 space::Glow::space_colors(accent)
@@ -1570,6 +1574,13 @@ impl Renderer {
             y += 26. + options.len() as f64 * MENU_ROW_HEIGHT;
         }
         for (action, label, row) in g.menu_rows() {
+            let label = if f.mode == Mode::Constellation
+                && action == Action::Background(Background::Album)
+            {
+                "Aura glow"
+            } else {
+                label
+            };
             let selected = match action {
                 Action::Background(choice) => choice == f.appearance.background,
                 Action::Font(choice) => choice == f.appearance.font,
@@ -1936,6 +1947,7 @@ mod player_tests {
             Mode::Space,
             Mode::Orbit,
             Mode::Aura,
+            Mode::Constellation,
             Mode::Pop,
             Mode::Sleeve,
         ] {
@@ -1949,7 +1961,7 @@ mod player_tests {
             });
             assert_eq!(
                 renderer.edge_glow.is_some(),
-                matches!(mode, Mode::Space | Mode::Aura)
+                matches!(mode, Mode::Space | Mode::Aura | Mode::Constellation)
             );
             assert_eq!(renderer.shutter.is_some(), mode == Mode::Space);
             assert_eq!(renderer.nebula.is_some(), mode == Mode::Orbit);
