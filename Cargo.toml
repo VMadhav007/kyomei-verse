@@ -1,9 +1,9 @@
 [package]
 name = "auxora"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
-description = "A native kinetic lyrics display for PhoneDeck"
+description = "A native kinetic lyrics display for Linux desktop players"
 
 [profile.release]
 lto = "thin"

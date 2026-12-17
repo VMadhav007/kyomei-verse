@@ -1,4 +1,4 @@
-// Native counterpart of PhoneDeck mobile/src/VoxelLyrics.tsx.
+// Kinetic lyric rendering for Aura mode.
 use super::*;
 use crate::timeline::AuraToken;
 
@@ -63,7 +63,7 @@ impl Renderer {
                 && text
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"()'-".contains(&b));
-            let (accent, secondary) = f.palette;
+            let (accent, secondary) = self.album_palette();
             let base = mix(
                 rgb(if token.emphasis { 0x7a1010 } else { accent }),
                 rgb(secondary),

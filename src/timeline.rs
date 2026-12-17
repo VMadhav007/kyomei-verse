@@ -58,31 +58,58 @@ impl Line {
         }
     }
 
-    // Estimate word onsets only for line-timed lyrics, once on first use.
+    fn split_beats(&self, bytes: Range<usize>, start: u64, end: u64, out: &mut Vec<Word>) {
+        let parts = self.text[bytes].split_whitespace();
+        let count = parts.clone().count() as u128;
+        let time = |i: usize| {
+            start + ((end.saturating_sub(start) as u128 * i as u128).div_ceil(count)) as u64
+        };
+        out.reserve(count as usize);
+        out.extend(parts.enumerate().map(|(i, text)| {
+            let offset = text.as_ptr() as usize - self.text.as_ptr() as usize;
+            Word {
+                at: time(i),
+                end: time(i + 1),
+                bytes: offset..offset + text.len(),
+            }
+        }));
+    }
+
     pub fn beats(&self) -> &[Word] {
         if !self.words.is_empty() {
             return &self.words;
         }
         self.beats.get_or_init(|| {
-            let count = self.text.split_whitespace().count() as u128;
-            let time = |i: usize| {
-                self.start
-                    + ((self.end.saturating_sub(self.start) as u128 * i as u128).div_ceil(count))
-                        as u64
-            };
-            self.text
-                .split_whitespace()
-                .enumerate()
-                .map(|(i, text)| {
-                    let start = text.as_ptr() as usize - self.text.as_ptr() as usize;
-                    Word {
-                        at: time(i),
-                        end: time(i + 1),
-                        bytes: start..start + text.len(),
-                    }
-                })
-                .collect()
+            let mut beats = Vec::new();
+            self.split_beats(0..self.text.len(), self.start, self.end, &mut beats);
+            beats
         })
+    }
+
+    pub fn constellation_beats(&self) -> &[Word] {
+        if self.words.is_empty() {
+            return self.beats();
+        }
+        // With explicit timing, beats() always borrows words, leaving the cache
+        // available for providers that timestamp whole phrases.
+        let split = self.beats.get_or_init(|| {
+            let mut beats = Vec::new();
+            if self
+                .words
+                .iter()
+                .any(|w| self.text[w.bytes.clone()].contains(char::is_whitespace))
+            {
+                for (i, word) in self.words.iter().enumerate() {
+                    let end = self
+                        .words
+                        .get(i + 1)
+                        .map_or(word.end, |next| word.end.min(next.at));
+                    self.split_beats(word.bytes.clone(), word.at, end, &mut beats);
+                }
+            }
+            beats
+        });
+        if split.is_empty() { &self.words } else { split }
     }
 
     pub fn word_at(&self, position: u64) -> Option<&Word> {
@@ -233,7 +260,7 @@ impl SpaceCue {
     }
 }
 
-// PhoneDeck mobile/src/VoxelLyrics.tsx uses a single sorted list across line breaks.
+// Aura uses a single sorted list across line breaks.
 #[derive(Debug)]
 pub struct AuraToken {
     pub at: f64,
@@ -254,12 +281,8 @@ impl AuraToken {
                     valid.push((at as f64, end as f64, text.to_owned()));
                 }
             };
-            if line.words.is_empty() {
-                push(line.start, line.end, &line.text);
-            } else {
-                for word in &line.words {
-                    push(word.at, word.end, &line.text[word.bytes.clone()]);
-                }
+            for word in line.beats() {
+                push(word.at, word.end, &line.text[word.bytes.clone()]);
             }
             let mut j = 0;
             while j < valid.len() {
@@ -344,8 +367,19 @@ impl AuraToken {
     }
 }
 
+pub const CONSTELLATION_SIZE: usize = 20;
+
+#[derive(Debug)]
+pub struct StarCue {
+    pub at: u64,
+    pub line: usize,
+    pub word: usize,
+    pub slot: usize,
+}
+
 #[derive(Debug)]
 pub struct Timeline {
+    stars: std::sync::OnceLock<Vec<StarCue>>,
     aura: std::sync::OnceLock<Vec<AuraToken>>,
     pub lines: Vec<Line>,
     pub duration: u64,
@@ -361,6 +395,7 @@ impl Timeline {
             duration,
             space_cues: Default::default(),
             aura: Default::default(),
+            stars: Default::default(),
         }
     }
 
@@ -368,7 +403,32 @@ impl Timeline {
         self.aura.get_or_init(|| AuraToken::build(&self.lines))
     }
 
+    pub fn stars(&self) -> &[StarCue] {
+        self.stars.get_or_init(|| {
+            let mut cues = Vec::new();
+            let mut slot = 0;
+            let mut end = 0;
+            for (i, line) in self.lines.iter().enumerate() {
+                for (j, word) in line.constellation_beats().iter().enumerate() {
+                    if word.at.saturating_sub(end) >= 1800 {
+                        slot = 0;
+                    }
+                    cues.push(StarCue {
+                        at: word.at,
+                        line: i,
+                        word: j,
+                        slot,
+                    });
+                    slot = (slot + 1) % CONSTELLATION_SIZE;
+                    end = word.end;
+                }
+            }
+            cues
+        })
+    }
+
     pub fn clear_style_cues(&mut self) {
+        self.stars.take();
         self.aura.take();
         self.space_cues.take();
     }
@@ -422,7 +482,7 @@ impl Timeline {
         Self::parse(&source, None).ok_or_else(|| "No timed lyrics found in this file.".into())
     }
 
-    fn parse(source: &str, duration: Option<u64>) -> Option<Self> {
+    pub(crate) fn parse(source: &str, duration: Option<u64>) -> Option<Self> {
         let offset = source
             .lines()
             .find_map(|line| {
@@ -439,6 +499,9 @@ impl Timeline {
             })
             .unwrap_or(0);
         let mut rows = BTreeMap::new();
+        // Charge repetitions before cloning the text or allocating word vectors.
+        let mut remaining_bytes = 2 * MAX_LRC;
+        let mut remaining_rows = 4096usize;
         for raw in source.lines() {
             let mut tail = raw.trim().trim_start_matches('\u{feff}').trim_start();
             let mut starts = Vec::new();
@@ -449,12 +512,20 @@ impl Timeline {
             if starts.is_empty() {
                 continue;
             }
+            remaining_rows = remaining_rows.checked_sub(starts.len())?;
+            remaining_bytes = remaining_bytes.checked_sub(tail.len().checked_mul(starts.len())?)?;
+            if tail.len() > 8192 {
+                return None;
+            }
             let (lead, tags) = word_tags(tail);
             let text = std::iter::once(lead)
                 .chain(tags.iter().map(|(_, chunk)| *chunk))
                 .collect::<String>()
                 .trim()
                 .to_owned();
+            if text.len() > 4096 {
+                return None;
+            }
             for &time in &starts {
                 let shift = offset.saturating_add(time - starts[0]);
                 let start = (time.saturating_add(offset)).max(0) as u64;
@@ -586,7 +657,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aura_matches_phonedeck_tokens_and_transitions() {
+    fn aura_tokens_and_transitions() {
         let tokens = AuraToken::build(&[
             Line::new(
                 0,
@@ -608,7 +679,7 @@ mod tests {
                 ["a", "b", "c", "d"].map(|w| (3000, 3500, w.into())).into(),
             ),
         ]);
-        // Expected values from buildTokens and transitionAt in VoxelLyrics.tsx.
+        // Line-only lyrics use evenly spaced beats, just like Constellation.
         let actual: Vec<_> = tokens
             .iter()
             .enumerate()
@@ -628,8 +699,9 @@ mod tests {
                 (0., "a b c", false, true, 0.),
                 (110., "d", false, false, 79.8),
                 (300., "go", true, false, 190.),
-                (1000., "hello there", false, false, 190.),
-                (2350., "(hello there)", false, false, 190.),
+                (1000., "hello", false, false, 190.),
+                (2000., "there", false, false, 190.),
+                (2600., "(there)", false, false, 168.),
                 (3000., "a b c d", true, true, 190.),
             ]
         );
@@ -639,10 +711,17 @@ mod tests {
             (1.9375, 1.)
         );
         assert_eq!(AuraToken::motion(&tokens, 3, 395, true, None), (2., 0.));
-        assert_eq!(AuraToken::active(&tokens, 2349), 4);
-        assert_eq!(AuraToken::active(&tokens, 2350), 5);
+        assert_eq!(AuraToken::active(&tokens, 1999), 4);
+        assert_eq!(AuraToken::active(&tokens, 2000), 5);
     }
     use std::time::Duration;
+
+    #[test]
+    fn repeated_lines_are_budgeted_before_expansion() {
+        let source = format!("{}{}", "[00:01]".repeat(1000), "a".repeat(2048));
+        assert!(Timeline::parse(&source, None).is_none());
+        assert!(Timeline::parse(&"[00:01]x\n".repeat(4097), None).is_none());
+    }
 
     #[test]
     fn lrc_offsets_repeats_and_unicode_word_ranges() {

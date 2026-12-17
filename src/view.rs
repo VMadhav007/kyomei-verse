@@ -13,6 +13,11 @@ use std::ptr;
     modifiers = "+verbatim"
 )]
 unsafe extern "C" {
+    fn gdk_pixbuf_loader_set_size(loader: Handle, width: i32, height: i32);
+    fn gdk_pixbuf_scale_simple(src: Handle, w: i32, h: i32, interpolation: i32) -> Handle;
+    fn gdk_pixbuf_get_pixels(src: Handle) -> *const u8;
+    fn gdk_pixbuf_get_rowstride(src: Handle) -> i32;
+    fn gdk_pixbuf_get_n_channels(src: Handle) -> i32;
     fn gdk_pixbuf_loader_new() -> Handle;
     fn gdk_pixbuf_loader_write(
         loader: Handle,
@@ -31,17 +36,115 @@ unsafe extern "C" {
     fn g_object_ref(object: Handle) -> Handle;
 }
 
-struct Cover(Handle);
+pub const MAX_COVER: usize = 15 * 1024 * 1024;
+const MAX_PIXELS: i64 = 16_777_216;
+
+fn allowed_size(w: i32, h: i32) -> bool {
+    (1..=8192).contains(&w) && (1..=8192).contains(&h) && i64::from(w) * i64::from(h) <= MAX_PIXELS
+}
+
+extern "C" fn prepare_cover(loader: Handle, w: i32, h: i32, data: Handle) {
+    // The loader emits size-prepared synchronously before pixel allocation.
+    // Request a thumbnail even when rejecting the source on close.
+    let longest = w.max(h);
+    if !allowed_size(w, h) {
+        unsafe {
+            *data.cast::<bool>() = true;
+            gdk_pixbuf_loader_set_size(loader, 1, 1);
+        }
+    } else if longest > 2048 {
+        unsafe {
+            gdk_pixbuf_loader_set_size(
+                loader,
+                (w * 2048 / longest).max(1),
+                (h * 2048 / longest).max(1),
+            );
+        }
+    }
+}
+
+struct Cover(Handle, (u32, u32));
+const DEFAULT_PALETTE: (u32, u32) = (0xe10600, 0xc8920a);
+
+// Sample two contrasting colors once, from the same decoded image used by GTK.
+fn album_colors(image: Handle) -> (u32, u32) {
+    unsafe {
+        let thumb = gdk_pixbuf_scale_simple(image, 8, 8, 2);
+        if thumb.is_null() {
+            return DEFAULT_PALETTE;
+        }
+        let pixels = gdk_pixbuf_get_pixels(thumb);
+        let stride = gdk_pixbuf_get_rowstride(thumb) as usize;
+        let channels = gdk_pixbuf_get_n_channels(thumb) as usize;
+        let mut colors = Vec::with_capacity(64);
+        if !pixels.is_null() && matches!(channels, 3 | 4) && stride >= 8 * channels {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let p = pixels.add(y * stride + x * channels);
+                    if channels == 4 && *p.add(3) < 128 {
+                        continue;
+                    }
+                    let rgb = [*p as i32, *p.add(1) as i32, *p.add(2) as i32];
+                    let hi = *rgb.iter().max().unwrap();
+                    let lo = *rgb.iter().min().unwrap();
+                    if hi >= 48 {
+                        colors.push((hi - lo + hi / 3, rgb));
+                    }
+                }
+            }
+        }
+        g_object_unref(thumb);
+        let Some(&(_, primary)) = colors.iter().max_by_key(|c| c.0) else {
+            return DEFAULT_PALETTE;
+        };
+        let secondary = colors
+            .iter()
+            .max_by_key(|(_, rgb)| (0..3).map(|i| (rgb[i] - primary[i]).pow(2)).sum::<i32>())
+            .unwrap()
+            .1;
+        let pack = |[r, g, b]: [i32; 3]| ((r << 16) | (g << 8) | b) as u32;
+        (pack(primary), pack(secondary))
+    }
+}
 impl Cover {
     fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_COVER || bytes.starts_with(b"GIF8") {
+            return None;
+        }
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let w = i32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+            let h = i32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+            if !allowed_size(w, h) {
+                return None;
+            }
+        }
+        let mut rejected = false;
         unsafe {
             let loader = gdk_pixbuf_loader_new();
+            if loader.is_null() {
+                return None;
+            }
+            g_signal_connect_data(
+                loader,
+                c"size-prepared".as_ptr(),
+                std::mem::transmute::<
+                    extern "C" fn(Handle, i32, i32, Handle),
+                    unsafe extern "C" fn(),
+                >(prepare_cover),
+                (&raw mut rejected).cast(),
+                None,
+                0,
+            );
             let written =
                 gdk_pixbuf_loader_write(loader, bytes.as_ptr(), bytes.len(), ptr::null_mut());
             let closed = gdk_pixbuf_loader_close(loader, ptr::null_mut());
             let image = gdk_pixbuf_loader_get_pixbuf(loader);
-            let cover = (written != 0 && closed != 0 && !image.is_null())
-                .then(|| Self(g_object_ref(image)));
+            let cover = (!rejected
+                && written != 0
+                && closed != 0
+                && !image.is_null()
+                && allowed_size(gdk_pixbuf_get_width(image), gdk_pixbuf_get_height(image)))
+            .then(|| Self(g_object_ref(image), album_colors(image)));
             g_object_unref(loader);
             cover
         }
@@ -82,7 +185,7 @@ const CAIRO_FILTER_BEST: i32 = 2;
 const CAIRO_FILTER_BILINEAR: i32 = 4;
 
 mod constellation;
-pub(crate) use constellation::BOUNCE_MS;
+pub(crate) use constellation::STAR_MS;
 mod liquid;
 mod orbit;
 mod pop;
@@ -123,7 +226,7 @@ impl Mode {
     pub fn frame_ms(self) -> u64 {
         match self {
             Self::Space => GLOW_FRAME_MS,
-            Self::Aura => 16,
+            Self::Aura | Self::Constellation => 16,
             _ => 33,
         }
     }
@@ -161,7 +264,14 @@ pub fn register_lyric_fonts() {
         return;
     }
     let executable = std::env::current_exe().ok();
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // A packaged binary reads adjacent assets only. Cargo builds can also
+    // use the checkout two levels above target/{debug,release}.
+    let checkout = executable
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with("target"))
+        .and_then(Path::parent);
     for file in [
         "assets/BBHHegarty-Regular.ttf",
         "newyork/NewYork PERSONAL USE.otf",
@@ -171,7 +281,7 @@ pub fn register_lyric_fonts() {
             .as_deref()
             .and_then(Path::parent)
             .into_iter()
-            .chain([checkout])
+            .chain(checkout)
         {
             let path = root.join(file);
             if path.is_file()
@@ -278,7 +388,7 @@ pub enum MotionLayer {
 
 pub const TITLE_BAR_HEIGHT: f64 = 56.;
 const SUB_NAV_HEIGHT: f64 = 40.;
-const FOOTER_HEIGHT: f64 = 83.;
+pub(crate) const FOOTER_HEIGHT: f64 = 83.;
 
 pub struct Geometry {
     stage: Rect,
@@ -501,7 +611,6 @@ pub struct Frame<'a> {
     pub seek: bool,
     pub reduced: bool,
     pub snap_position: Option<u64>,
-    pub palette: (u32, u32),
 }
 
 struct Canvas(Handle);
@@ -1045,8 +1154,9 @@ impl Renderer {
         {
             self.liquid_art = None;
         }
-        let needs_accent = matches!(f.mode, Mode::Space | Mode::Constellation)
-            || (f.mode.background_slot().is_some() && f.appearance.background == Background::Album);
+        let needs_accent = f.mode == Mode::Space
+            || (matches!(f.mode, Mode::Sleeve | Mode::Poster)
+                && f.appearance.background == Background::Album);
         if !needs_accent {
             self.frost = None;
         }
@@ -1072,7 +1182,7 @@ impl Renderer {
             };
             let (gw, gh) = (space::GLOW_WIDTH, space::GLOW_HEIGHT);
             let colors = if f.mode != Mode::Space {
-                space::Glow::album_colors(f.palette)
+                space::Glow::album_colors(self.album_palette())
             } else {
                 space::Glow::space_colors(accent)
             };
@@ -1266,6 +1376,13 @@ impl Renderer {
                 cairo_paint(c.0);
             });
         }
+    }
+
+    fn album_palette(&self) -> (u32, u32) {
+        self.cover
+            .as_ref()
+            .and_then(|(_, cover)| cover.as_ref())
+            .map_or(DEFAULT_PALETTE, |cover| cover.1)
     }
 
     fn invalidate_cover(&mut self) {
@@ -1695,8 +1812,8 @@ impl Renderer {
                 c.panel(mark, 22., rgba(0xd2d2d7, 0.14), None);
                 waveform(c, mark.mid(), mark.y + mark.h / 2., ACCENT);
                 self.label(c, f.message, x, title_y, headline);
-                let help = if f.message == "PhoneDeck is offline." {
-                    "Start the PhoneDeck bridge to sync with your desktop player."
+                let help = if f.message == "Waiting for playback" {
+                    "Play a song in your desktop player to sync lyrics."
                 } else if f.live {
                     "Open an LRC file to use your own timing."
                 } else {
@@ -1937,9 +2054,21 @@ mod player_tests {
     use super::*;
 
     #[test]
+    fn artwork_size_limits() {
+        assert!(allowed_size(4096, 4096));
+        assert!(!allowed_size(4097, 4096));
+        assert!(!allowed_size(i32::MAX, i32::MAX));
+        assert!(!allowed_size(0, 1));
+        let mut ppm = b"P6\n4096 2\n255\n".to_vec();
+        ppm.resize(ppm.len() + 4096 * 2 * 3, 128);
+        let cover = Cover::decode(&ppm).unwrap();
+        assert_eq!(unsafe { gdk_pixbuf_get_width(cover.0) }, 2048);
+    }
+
+    #[test]
     fn switching_styles_drops_inactive_render_buffers() {
         let mut renderer = Renderer::new();
-        let mut state = crate::State::new(8765, false);
+        let mut state = crate::State::new(false);
         state.online = Some(Timeline::demo());
         let screen = Surface::image(740, 540);
         for mode in [
@@ -1974,7 +2103,7 @@ mod player_tests {
     #[test]
     fn aura_renders_motion_and_a_static_reduced_frame() {
         let mut renderer = Renderer::new();
-        let mut state = crate::State::new(8765, false);
+        let mut state = crate::State::new(false);
         state.mode = Mode::Aura;
         state.scene_from = 1.;
         state.online = Some(Timeline::demo());
@@ -1999,7 +2128,7 @@ mod player_tests {
 
     #[test]
     fn constellation_has_no_clock_before_the_first_cue() {
-        let mut state = crate::State::new(8765, true);
+        let mut state = crate::State::new(true);
         state.mode = Mode::Constellation;
         state.scene_from = 1.;
         state.online = Some(Timeline::new(
@@ -2031,7 +2160,7 @@ mod player_tests {
 
     #[test]
     fn fullscreen_art_keeps_top_and_bottom_and_reuses_wallpaper() {
-        let mut state = crate::State::new(8765, true);
+        let mut state = crate::State::new(true);
         state.mode = Mode::Constellation;
         state.scene_from = 1.;
         state.appearance.background = Background::Artwork;
@@ -2062,7 +2191,7 @@ mod player_tests {
     #[test]
     fn fullscreen_space_paints_words_with_or_without_the_dock() {
         let mut renderer = Renderer::new();
-        let mut state = crate::State::new(8765, false);
+        let mut state = crate::State::new(false);
         state.mode = Mode::Space;
         state.scene_from = 1.;
         state.online = Some(Timeline::new(
@@ -2116,7 +2245,7 @@ mod player_tests {
 
     #[test]
     fn liquid_uses_current_art_and_releases_cache_when_disabled() {
-        let mut state = crate::State::new(8765, true);
+        let mut state = crate::State::new(true);
         state.mode = Mode::Poster;
         state.scene_from = 1.;
         state.appearance.background = Background::Liquid;

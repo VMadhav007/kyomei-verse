@@ -1,15 +1,14 @@
-use crate::timeline::{Clock, Line, Timeline};
+mod mpris;
+use crate::timeline::{Clock, MAX_LRC, Timeline};
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::marker::PhantomData;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::process::{Command as Process, Stdio};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_REPLY: usize = 1024 * 1024;
 
@@ -21,7 +20,7 @@ pub struct Playback {
     pub title: String,
     pub artist: String,
     pub album: String,
-    artwork: String,
+    pub artwork: String,
     pub source: String,
     pub clock: Clock,
     pub playing: bool,
@@ -32,8 +31,7 @@ pub struct Playback {
 }
 
 pub enum Event {
-    Artwork(String, Vec<u8>),
-    Palette(String, (u32, u32)),
+    Artwork(String, String, Vec<u8>),
     Playback(Box<Playback>),
     Disconnected,
     Lyrics(String, Result<Timeline, &'static str>),
@@ -54,166 +52,177 @@ struct Command {
     track: String,
 }
 
+// A slow worker needs only the newest track. A single wake token keeps
+// submissions nonblocking, including when the UI is draining bridge events.
+struct Latest<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    signal: mpsc::SyncSender<()>,
+}
+
+impl<T> Latest<T> {
+    fn channel() -> (Self, impl Iterator<Item = T>) {
+        let (signal, ready) = mpsc::sync_channel(1);
+        let slot = Arc::new(Mutex::new(None));
+        let pending = Arc::clone(&slot);
+        (
+            Self { slot, signal },
+            ready
+                .into_iter()
+                .filter_map(move |_| pending.lock().unwrap().take()),
+        )
+    }
+
+    fn submit(&self, value: T) {
+        *self.slot.lock().unwrap() = Some(value);
+        let _ = self.signal.try_send(());
+    }
+}
+
+struct Query {
+    key: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: u64,
+}
 pub struct Bridge {
     pub events: mpsc::Receiver<Event>,
-    lookup: mpsc::Sender<String>,
-    palette: mpsc::Sender<String>,
-    commands: mpsc::Sender<Command>,
+    lookup: Latest<Query>,
+    commands: mpsc::SyncSender<Command>,
     stopped: Arc<AtomicBool>,
     feed: JoinHandle<()>,
 }
-
 impl Bridge {
-    pub fn connect(port: u16, wake: fn()) -> Self {
-        let (events, receiver) = mpsc::channel();
-        let (palette, palette_jobs) = mpsc::channel::<String>();
-        let (lookup, lookup_jobs) = mpsc::channel::<String>();
-        let (commands, control_jobs) = mpsc::channel::<Command>();
+    pub fn connect(wake: fn(), online: bool) -> Self {
+        let (events, receiver) = mpsc::sync_channel(4);
+        let (commands, controls) = mpsc::sync_channel(8);
+        let (lookup, queries) = Latest::<Query>::channel();
+        let (art, covers) = Latest::<(String, String)>::channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let notify = events.clone();
         let feed = thread::spawn(move || {
-            let mut cursor = String::new();
+            let mut preferred = String::new();
+            let mut last_art = None;
             let mut disconnected = false;
-            let mut artwork_key = String::new();
-            let mut started = None;
+            let mut bus = None;
             while !stop.load(Ordering::Relaxed) {
-                let path = format!("/media/events?since={}", encode(&cursor));
-                let result = request(port, &path, None, 16).and_then(|json| playback(&json));
+                if bus.is_none() {
+                    bus = mpris::Bus::open();
+                }
+                let state = bus.as_ref().and_then(|bus| bus.current(&preferred));
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match result {
-                    Ok(state) => {
-                        cursor.clone_from(&state.event);
-                        disconnected = false;
-                        let art_state = if artwork_key != state.key {
-                            artwork_key.clone_from(&state.key);
-                            (!state.key.is_empty()).then(|| {
-                                (
-                                    state.key.clone(),
-                                    state.player.clone(),
-                                    state.artwork.clone(),
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        if notify.send(Event::Playback(Box::new(state))).is_err() {
+                if let Some(state) = state {
+                    preferred.clone_from(&state.player);
+                    disconnected = false;
+                    let job = (state.key.clone(), state.artwork.clone());
+                    let playing = state.playing;
+                    if notify.send(Event::Playback(Box::new(state))).is_err() {
+                        break;
+                    }
+                    wake();
+                    if last_art.as_ref() != Some(&job) {
+                        if !job.1.is_empty() {
+                            art.submit(job.clone())
+                        }
+                        last_art = Some(job);
+                    }
+                    thread::park_timeout(Duration::from_millis(if playing { 500 } else { 1000 }));
+                } else {
+                    if !disconnected {
+                        if notify.send(Event::Disconnected).is_err() {
                             break;
                         }
-                        if let Some((key, player, artwork)) = art_state {
-                            let notify = notify.clone();
-                            thread::spawn(move || {
-                                if let Some(bytes) = load_artwork(&player, &artwork)
-                                    && notify.send(Event::Artwork(key, bytes)).is_ok()
-                                {
-                                    wake();
-                                }
-                            });
-                        }
                         wake();
+                        disconnected = true;
+                        last_art = None;
                     }
-                    Err(error) => {
-                        cursor.clear();
-                        if error.kind() == io::ErrorKind::ConnectionRefused
-                            && started
-                                .is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(30))
-                        {
-                            started = Some(Instant::now());
-                            if start_local_bridge(port) {
-                                thread::park_timeout(Duration::from_millis(350));
-                                continue;
-                            }
-                        }
-                        if !disconnected {
-                            if notify.send(Event::Disconnected).is_err() {
-                                break;
-                            }
-                            wake();
-                            disconnected = true;
-                            artwork_key.clear();
-                        }
-                        thread::park_timeout(Duration::from_secs(3));
-                    }
+                    bus = None;
+                    thread::park_timeout(Duration::from_secs(2));
                 }
             }
         });
-
         let notify = events.clone();
+        let stop = stopped.clone();
         thread::spawn(move || {
-            while let Ok(mut key) = lookup_jobs.recv() {
-                for latest in lookup_jobs.try_iter() {
-                    key = latest;
-                }
-                let result = request(
-                    port,
-                    &format!("/media/lyrics?track={}", encode(&key)),
-                    None,
-                    18,
-                )
-                .map_err(|_| "Lyrics lookup timed out.")
-                .and_then(|json| lyrics(&json));
-                if notify.send(Event::Lyrics(key, result)).is_err() {
+            for (key, uri) in covers {
+                if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                wake();
-            }
-        });
-
-        let notify = events.clone();
-        thread::spawn(move || {
-            while let Ok(mut key) = palette_jobs.recv() {
-                for latest in palette_jobs.try_iter() {
-                    key = latest;
-                }
-                let path = format!("/media/lyrics/palette?track={}", encode(&key));
-                if let Ok(json) = request(port, &path, None, 8)
-                    && let Some(colors) = parse_palette(&json)
-                    && notify.send(Event::Palette(key, colors)).is_ok()
-                {
-                    wake();
-                }
-            }
-        });
-
-        thread::spawn(move || {
-            let mut token = None;
-            while let Ok(command) = control_jobs.recv() {
-                if send_control(port, &command, &mut token).is_err() {
-                    token = None;
-                    if events.send(Event::ControlFailed).is_err() {
+                if let Some(bytes) = load_artwork(&uri, online) {
+                    if notify.send(Event::Artwork(key, uri, bytes)).is_err() {
                         break;
                     }
                     wake();
                 }
             }
         });
-
+        let notify = events.clone();
+        let stop = stopped.clone();
+        thread::spawn(move || {
+            for q in queries {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let result = if online {
+                    lyrics(&q)
+                } else {
+                    Err("Open a local LRC file.")
+                };
+                if notify.send(Event::Lyrics(q.key, result)).is_err() {
+                    break;
+                }
+                wake();
+                // Bound requests when a user skips many tracks.
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let stop = stopped.clone();
+        let refresh = feed.thread().clone();
+        thread::spawn(move || {
+            for command in controls {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if mpris::Bus::open()
+                    .and_then(|bus| bus.control(&command))
+                    .is_none()
+                {
+                    if events.send(Event::ControlFailed).is_err() {
+                        break;
+                    }
+                    wake();
+                }
+                refresh.unpark();
+            }
+        });
         Self {
             events: receiver,
             lookup,
-            palette,
             commands,
             stopped,
             feed,
         }
     }
-
-    pub fn palette(&self, key: &str) {
-        let _ = self.palette.send(key.to_owned());
-    }
-
-    pub fn lookup(&self, key: &str) {
-        let _ = self.lookup.send(key.to_owned());
-    }
-
-    pub fn command(&self, state: &Playback, control: Control) {
-        let _ = self.commands.send(Command {
-            control,
-            player: state.player.clone(),
-            track: state.track.clone(),
+    pub fn lookup(&self, p: &Playback) {
+        self.lookup.submit(Query {
+            key: p.key.clone(),
+            title: p.title.clone(),
+            artist: p.artist.split(" · ").next().unwrap_or_default().into(),
+            album: p.album.clone(),
+            duration: p.clock.duration,
         });
+    }
+    pub fn command(&self, state: &Playback, control: Control) -> bool {
+        self.commands
+            .try_send(Command {
+                control,
+                player: state.player.clone(),
+                track: state.track.clone(),
+            })
+            .is_ok()
     }
 }
 
@@ -224,142 +233,93 @@ impl Drop for Bridge {
     }
 }
 
-fn load_artwork(player: &str, supplied: &str) -> Option<Vec<u8>> {
-    let metadata;
-    let uri = if supplied.is_empty() {
-        if !player.starts_with("org.mpris.MediaPlayer2.") {
-            return None;
-        }
-        let output = Process::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--timeout",
-                "3",
-                "--dest",
-                player,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.mpris.MediaPlayer2.Player",
-                "Metadata",
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        metadata = String::from_utf8(output.stdout).ok()?;
-        metadata
-            .split_once("'mpris:artUrl': <'")?
-            .1
-            .split_once("'>")?
-            .0
-    } else {
-        supplied
-    };
-    if !uri.starts_with("https://") && !uri.starts_with("file:///") {
+fn bounded_output(command: &mut Process, limit: usize) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let result = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() > limit {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
-    let output = Process::new("curl")
-        .args([
+    child.wait().ok()?.success().then_some(bytes)
+}
+
+fn download(uri: &str, limit: usize) -> Option<Vec<u8>> {
+    if !uri.starts_with("https://") || uri.len() > 32768 {
+        return None;
+    }
+    bounded_output(
+        Process::new("curl").args([
             "--disable",
-            "--fail",
+            "--globoff",
             "--silent",
+            "--fail",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "3",
             "--max-time",
             "8",
             "--max-filesize",
-            "15728640",
-            "--proto",
-            "=https,file",
+            &limit.to_string(),
+            "--user-agent",
+            concat!(
+                "KyomeiVerse/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/VMadhav007/kyomei-verse)"
+            ),
             "--",
             uri,
-        ])
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+        ]),
+        limit,
+    )
 }
 
-fn start_local_bridge(port: u16) -> bool {
-    let path = std::env::var_os("AUXORA_PHONEDECK")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let executable = std::env::current_exe().ok()?;
-            executable
-                .ancestors()
-                .map(|dir| dir.join("phonedeck").join("phonedeck.py"))
-                .find(|path| path.is_file())
-        });
-    let Some(path) = path.filter(|path| path.is_file()) else {
-        return false;
-    };
-    let Ok(mut child) = Process::new("python3")
-        .arg(path)
-        .args(["--port", &port.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    // The phone and other Auxora windows may continue using this shared bridge.
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
-    true
-}
-
-fn request(port: u16, path: &str, form: Option<&str>, timeout: u64) -> io::Result<Json> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-    socket.set_read_timeout(Some(Duration::from_secs(timeout)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let method = if form.is_some() { "POST" } else { "GET" };
-    write!(
-        socket,
-        "{method} {path} HTTP/1.0\r\nHost: {address}\r\nX-PhoneDeck: app\r\nConnection: close\r\n"
-    )?;
-    if let Some(form) = form {
-        write!(
-            socket,
-            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
-            form.len()
-        )?;
-    } else {
-        socket.write_all(b"\r\n")?;
+fn load_artwork(uri: &str, online: bool) -> Option<Vec<u8>> {
+    if let Some(path) = uri.strip_prefix("file://").filter(|p| p.starts_with('/')) {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::new();
+        while let Some(b) = bytes.next() {
+            decoded.push(if b == b'%' {
+                let mut digit = || (bytes.next()? as char).to_digit(16);
+                (digit()? * 16 + digit()?) as u8
+            } else {
+                b
+            });
+        }
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(decoded));
+        if !path.is_file() {
+            return None;
+        }
+        let mut data = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(crate::view::MAX_COVER as u64 + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        return (data.len() <= crate::view::MAX_COVER).then_some(data);
     }
-
-    let mut response = Vec::new();
-    socket
-        .take(MAX_REPLY as u64 + 1)
-        .read_to_end(&mut response)?;
-    if response.len() > MAX_REPLY {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PhoneDeck reply is too large",
-        ));
+    if !online {
+        return None;
     }
-    let split = response
-        .windows(4)
-        .position(|bytes| bytes == b"\r\n\r\n")
-        .ok_or_else(invalid_reply)?;
-    let status = response.split(|&byte| byte == b' ').nth(1);
-    match status {
-        Some(b"200") => Json::parse(&response[split + 4..]),
-        Some(b"403") => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "PhoneDeck token expired",
-        )),
-        _ => Err(invalid_reply()),
-    }
+    download(uri, crate::view::MAX_COVER)
 }
 
 fn invalid_reply() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "Invalid PhoneDeck reply")
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid lyric response")
 }
-
 fn encode(value: &str) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(value.len());
@@ -373,151 +333,67 @@ fn encode(value: &str) -> String {
     result
 }
 
-fn send_control(port: u16, command: &Command, token: &mut Option<String>) -> io::Result<()> {
-    if token.is_none() {
-        let current = request(port, "/connection", None, 3)?
-            .value()
-            .string(c"token");
-        if current.is_empty() {
-            return Err(invalid_reply());
-        }
-        *token = Some(current);
+fn lyrics(q: &Query) -> Result<Timeline, &'static str> {
+    if q.artist.is_empty() || q.title.is_empty() {
+        return Err("No synced lyrics found.");
     }
-    let (action, value) = match command.control {
-        Control::Play => ("Play", 0),
-        Control::Pause => ("Pause", 0),
-        Control::Previous => ("Previous", 0),
-        Control::Next => ("Next", 0),
-        Control::Seek(ms) => ("seek", ms.saturating_mul(1000)),
-    };
-    let form = |token: &str| {
-        format!(
-            "action={action}&value={value}&token={}&player={}&track={}",
-            encode(token),
-            encode(&command.player),
-            encode(&command.track)
-        )
-    };
-    let result = request(
-        port,
-        "/media",
-        Some(&form(token.as_deref().unwrap_or_default())),
-        4,
+    let query = format!(
+        "track_name={}&artist_name={}",
+        encode(&q.title),
+        encode(&q.artist)
     );
-    if result
-        .as_ref()
-        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
-    {
-        // The bridge rejected the old token before executing the command.
-        let current = request(port, "/connection", None, 3)?
-            .value()
-            .string(c"token");
-        if current.is_empty() {
-            return Err(invalid_reply());
+    if !q.album.is_empty() && q.duration > 0 {
+        let url = format!(
+            "https://lrclib.net/api/get?{query}&album_name={}&duration={}",
+            encode(&q.album),
+            (q.duration + 500) / 1000
+        );
+        if let Some(data) = download(&url, MAX_REPLY)
+            && let Ok(json) = Json::parse(&data)
+        {
+            if json.value().boolean(c"instrumental") {
+                return Err("This track is instrumental.");
+            }
+            if let Some(t) = timed(json.value(), q.duration) {
+                return Ok(t);
+            }
         }
-        let result = request(port, "/media", Some(&form(&current)), 4);
-        *token = Some(current);
-        return result.map(|_| ());
     }
-    result.map(|_| ())
+    let data = download(&format!("https://lrclib.net/api/search?{query}"), MAX_REPLY)
+        .ok_or("The lyrics service is offline.")?;
+    let json = Json::parse(&data).map_err(|_| "Invalid lyrics response.")?;
+    select(&json, q).ok_or("No synced lyrics found.")
 }
-
-fn playback(json: &Json) -> io::Result<Playback> {
-    let json = json.value();
-    let event = json.string(c"event");
-    if event.is_empty() {
-        return Err(invalid_reply());
+fn timed(v: Value<'_>, duration: u64) -> Option<Timeline> {
+    let lrc = v.string(c"syncedLyrics");
+    if lrc.is_empty() || lrc.len() > MAX_LRC {
+        return None;
     }
-    let playing = json.string(c"status") == "Playing";
-    let rate = json.get(c"rate").map_or(1., Value::number);
-    let duration = json.integer(c"length") / 1000;
-    let position = json.integer(c"position") / 1000;
-    Ok(Playback {
-        event,
-        key: json.string(c"trackKey"),
-        player: json.string(c"player"),
-        track: json.string(c"track"),
-        title: json.string(c"title"),
-        artist: json.string(c"artist"),
-        album: json.string(c"album"),
-        artwork: json.string(c"artUrl"),
-        source: json.string(c"source"),
-        clock: Clock {
-            anchor: Instant::now(),
-            position,
-            rate: if playing && rate.is_finite() && rate > 0. {
-                rate
-            } else {
-                f64::from(playing)
-            },
-            duration,
-        },
-        playing,
-        toggle: json.boolean(c"toggle"),
-        previous: json.boolean(c"previous"),
-        next: json.boolean(c"next"),
-        seek: json.boolean(c"seek"),
-    })
+    Timeline::parse(&lrc, (duration != 0).then_some(duration))
 }
-
-fn parse_palette(json: &Json) -> Option<(u32, u32)> {
-    let color = |key| {
-        let value = json.value().string(key);
-        let hex = value.strip_prefix('#')?;
-        if hex.len() != 6 {
-            return None;
-        }
-        u32::from_str_radix(hex, 16).ok()
-    };
-    Some((color(c"accent")?, color(c"secondary")?))
-}
-
-fn lyrics(json: &Json) -> Result<Timeline, &'static str> {
-    let json = json.value();
-    match json.string(c"status").as_str() {
-        "ready" => {}
-        "instrumental" => return Err("This track is instrumental."),
-        "offline" => return Err("The lyrics service is offline."),
-        _ => return Err("No synced lyrics found."),
-    }
-    let mut lines: Vec<_> = json
-        .get(c"lines")
-        .into_iter()
-        .flat_map(Value::items)
-        .take(600)
-        .filter_map(|row| {
-            let start = row.integer(c"start");
-            let end = row.integer(c"end");
-            let text = row.string(c"text");
-            if start >= end {
+fn select(json: &Json, q: &Query) -> Option<Timeline> {
+    let mut matches: Vec<_> = json
+        .value()
+        .items()
+        .take(25)
+        .filter_map(|item| {
+            if item.string(c"trackName").to_lowercase() != q.title.to_lowercase() {
                 return None;
             }
-            let words = row
-                .get(c"words")
-                .into_iter()
-                .flat_map(Value::items)
-                .take(80)
-                .filter_map(|word| {
-                    Some((
-                        word.index(0)?.unsigned(),
-                        word.index(1)?.unsigned(),
-                        word.index(2)?.text(),
-                    ))
-                })
-                .collect();
-            Some(Line::new(start, end, text, words))
+            let delta = if q.duration == 0 {
+                0
+            } else {
+                ((item.get(c"duration")?.number() * 1000.) as u64).abs_diff(q.duration)
+            };
+            if delta > 5000 {
+                return None;
+            }
+            Some((delta, item))
         })
         .collect();
-    lines.sort_by_key(|line| line.start);
-    lines.dedup_by_key(|line| line.start);
-    let duration = lines
-        .iter()
-        .map(|line| line.end)
-        .max()
-        .ok_or("No synced lyrics found.")?;
-    Ok(Timeline::new(lines, duration))
+    matches.sort_by_key(|x| x.0);
+    matches.into_iter().find_map(|(_, v)| timed(v, q.duration))
 }
-
 struct Json(NonNull<c_void>);
 
 impl Json {
@@ -563,17 +439,11 @@ impl<'a> Value<'a> {
                 .into_owned()
         }
     }
-    fn unsigned(self) -> u64 {
-        unsafe { json_object_get_int64(self.0.as_ptr()) }.max(0) as u64
-    }
     fn number(self) -> f64 {
         unsafe { json_object_get_double(self.0.as_ptr()) }
     }
     fn string(self, key: &CStr) -> String {
         self.get(key).map(Self::text).unwrap_or_default()
-    }
-    fn integer(self, key: &CStr) -> u64 {
-        self.get(key).map_or(0, Self::unsigned)
     }
     fn boolean(self, key: &CStr) -> bool {
         self.get(key)
@@ -606,7 +476,6 @@ unsafe extern "C" {
         value: *mut *mut c_void,
     ) -> c_int;
     fn json_object_get_string(object: *mut c_void) -> *const c_char;
-    fn json_object_get_int64(object: *mut c_void) -> i64;
     fn json_object_get_double(object: *mut c_void) -> f64;
     fn json_object_get_boolean(object: *mut c_void) -> c_int;
     fn json_object_array_get_idx(object: *mut c_void, index: usize) -> *mut c_void;
@@ -619,32 +488,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aura_palette_requires_two_rgb_colors() {
-        let colors = Json::parse(br##"{"accent":"#d8d8d8","secondary":"#929292"}"##).unwrap();
-        assert_eq!(parse_palette(&colors), Some((0xd8d8d8, 0x929292)));
-        assert_eq!(
-            parse_palette(&Json::parse(br#"{"status":"stale"}"#).unwrap()),
-            None
-        );
+    fn slow_worker_only_receives_latest_job() {
+        let (queue, mut jobs) = Latest::channel();
+        for i in 0..10000 {
+            queue.submit(i);
+        }
+        assert_eq!(jobs.next(), Some(9999));
+        queue.submit(10000);
+        drop(queue);
+        assert_eq!(jobs.collect::<Vec<_>>(), vec![10000]);
     }
 
     #[test]
-    fn bridge_timing_uses_mpris_microseconds_and_lyric_milliseconds() {
-        let state = Json::parse(br#"{"event":"epoch-2","trackKey":"track","status":"Playing","rate":1.5,"position":2200000,"length":9000000}"#).unwrap();
-        let state = playback(&state).unwrap();
-        assert_eq!(state.clock.position, 2200);
-        assert_eq!(state.clock.duration, 9000);
-        assert_eq!(state.clock.rate, 1.5);
-
-        let response = Json::parse(br#"{"status":"ready","lines":[{"start":1200,"end":4000,"text":"After glow","words":[[1200,2000,"After "],[2000,4000,"glow"]]}]}"#).unwrap();
-        let timeline = lyrics(&response).unwrap();
-        let (_, line) = timeline.at(state.clock.position).unwrap();
+    fn output_limit_is_inclusive() {
         assert_eq!(
-            &line.text[line.word_at(state.clock.position).unwrap().bytes.clone()],
-            "glow"
+            bounded_output(Process::new("printf").arg("abcd"), 4).unwrap(),
+            b"abcd"
         );
+        assert!(bounded_output(Process::new("printf").arg("abcde"), 4).is_none());
+    }
 
-        let invalid = Json::parse(br#"{"status":"ready","lines":{}}"#).unwrap();
-        assert!(lyrics(&invalid).is_err());
+    #[test]
+    fn direct_lyrics_choose_synced_version_with_matching_length() {
+        let json=Json::parse(br#"[{"trackName":"Example","duration":50,"syncedLyrics":"[00:01]Wrong"},{"trackName":"Example","duration":20,"syncedLyrics":"[00:01]Right"}]"#).unwrap();
+        let q = Query {
+            key: String::new(),
+            title: "Example".into(),
+            artist: "Band".into(),
+            album: String::new(),
+            duration: 20000,
+        };
+        let timeline = select(&json, &q).unwrap();
+        assert_eq!(timeline.at(1500).unwrap().1.text, "Right");
+        assert_eq!(timeline.duration, 20000);
+        assert_eq!(encode("a & b"), "a%20%26%20b");
+    }
+    #[test]
+    #[ignore = "uses the public LRCLIB API"]
+    fn online_sample() {
+        let q = Query {
+            key: String::new(),
+            title: "Yellow".into(),
+            artist: "Coldplay".into(),
+            album: "Parachutes".into(),
+            duration: 269000,
+        };
+        let timeline = lyrics(&q).unwrap();
+        assert!(timeline.lines.len() > 5);
+    }
+
+    #[test]
+    fn offline_rejects_remote_covers_and_devices() {
+        assert!(load_artwork("https://example.invalid/art", false).is_none());
+        assert!(load_artwork("file:///dev/zero", true).is_none());
     }
 }

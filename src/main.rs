@@ -16,7 +16,6 @@ use view::{
     Action, Appearance, Background, Frame, Geometry, Mode, MotionLayer, Renderer, TITLE_BAR_HEIGHT,
 };
 
-const DEFAULT_PORT: u16 = 8765;
 const MIN_WIDTH: i32 = 740;
 const MIN_HEIGHT: i32 = 540;
 const WIDTH: i32 = 1160;
@@ -50,8 +49,8 @@ struct Dock {
 impl Dock {
     fn new(now: Instant) -> Self {
         Self {
-            from: 0.,
-            open: false,
+            from: 1.,
+            open: true,
             changed: now,
             pointer_inside: false,
             hide_after: None,
@@ -95,10 +94,8 @@ struct State {
     cover: Option<Vec<u8>>,
     bridge: Option<Bridge>,
     clock: Clock,
-    port: u16,
     reduced: bool,
     snap_position: Option<u64>,
-    palette: Option<(u32, u32)>,
     message: &'static str,
     error: Option<String>,
     hover: Option<Action>,
@@ -107,7 +104,7 @@ struct State {
 }
 
 impl State {
-    fn new(port: u16, reduced: bool) -> Self {
+    fn new(reduced: bool) -> Self {
         let clock = Clock {
             anchor: Instant::now(),
             position: 0,
@@ -117,7 +114,6 @@ impl State {
         Self {
             mode: Mode::default(),
             snap_position: None,
-            palette: None,
             scene_from: 0.,
             scene_changed: clock.anchor,
             appearance: Appearance::default(),
@@ -130,7 +126,6 @@ impl State {
             cover: None,
             bridge: None,
             clock,
-            port,
             reduced,
             message: "",
             error: None,
@@ -144,9 +139,9 @@ impl State {
         self.bridge.is_some()
     }
 
-    fn connect_live(&mut self) {
-        self.message = "Connecting to PhoneDeck…";
-        self.bridge = Some(Bridge::connect(self.port, wake));
+    fn connect_live(&mut self, online: bool) {
+        self.message = "Looking for a desktop player…";
+        self.bridge = Some(Bridge::connect(wake, online));
     }
 
     fn position(&self, now: Instant) -> u64 {
@@ -184,7 +179,7 @@ impl State {
             timeline,
             track,
         });
-        self.request_palette();
+
         self.error = None;
         Ok(())
     }
@@ -202,16 +197,6 @@ impl State {
         self.online.as_ref()
     }
 
-    fn request_palette(&self) {
-        if self.mode.aura_background(self.appearance.background)
-            && self.palette.is_none()
-            && self.selected_timeline().is_some()
-            && let (Some(bridge), Some(playback)) = (&self.bridge, &self.playback)
-        {
-            bridge.palette(&playback.key);
-        }
-    }
-
     fn process_events(&mut self) -> bool {
         let mut redraw = false;
         while let Some(event) = self
@@ -224,18 +209,13 @@ impl State {
             let playback_event = matches!(event, Event::Playback(_));
             redraw |= !playback_event;
             match event {
-                Event::Palette(key, colors) => {
-                    if self.playback.as_ref().is_some_and(|p| p.key == key) {
-                        self.palette = Some(colors);
-                    }
-                }
-                Event::Artwork(key, bytes) => {
+                Event::Artwork(key, uri, bytes) => {
                     if self
                         .playback
                         .as_ref()
-                        .is_some_and(|playback| playback.key == key)
+                        .is_some_and(|playback| playback.key == key && playback.artwork == uri)
                     {
-                        self.artwork = Some((key, bytes));
+                        self.artwork = Some((uri, bytes));
                     }
                 }
                 Event::Playback(playback) => redraw |= self.update_playback(playback),
@@ -246,7 +226,7 @@ impl State {
                     self.clock.rate = 0.;
                     self.clock.position = 0;
                     self.clock.duration = 0;
-                    self.message = "PhoneDeck is offline.";
+                    self.message = "Waiting for playback";
                 }
                 Event::Lyrics(key, result) => {
                     if self
@@ -260,7 +240,6 @@ impl State {
                                     self.snap_position = Some(self.position(Instant::now()));
                                 }
                                 self.online = Some(timeline);
-                                self.request_palette();
                             }
                             Err(message) => self.message = message,
                         }
@@ -279,9 +258,14 @@ impl State {
             .playback
             .as_ref()
             .is_none_or(|previous| previous.key != playback.key);
-        if changed {
+        let new_cover = self
+            .playback
+            .as_ref()
+            .is_some_and(|old| old.artwork != playback.artwork);
+        if changed || new_cover {
             self.artwork = None;
-            self.palette = None;
+        }
+        if changed {
             self.online = None;
             self.error = None;
             if !playback.key.is_empty() {
@@ -293,25 +277,28 @@ impl State {
                     }
                 }
                 self.message = "Finding timed lyrics…";
-                if let Some(bridge) = &self.bridge {
-                    bridge.lookup(&playback.key);
+                if self.local.is_none()
+                    && let Some(bridge) = &self.bridge
+                {
+                    bridge.lookup(&playback);
                 }
             } else {
                 self.message = "Play a song to get started.";
             }
         }
 
-        let metadata_changed = self.playback.as_ref().is_none_or(|old| {
-            old.title != playback.title
-                || old.artist != playback.artist
-                || old.album != playback.album
-                || old.source != playback.source
-                || old.playing != playback.playing
-                || old.toggle != playback.toggle
-                || old.previous != playback.previous
-                || old.next != playback.next
-                || old.seek != playback.seek
-        });
+        let metadata_changed = new_cover
+            || self.playback.as_ref().is_none_or(|old| {
+                old.title != playback.title
+                    || old.artist != playback.artist
+                    || old.album != playback.album
+                    || old.source != playback.source
+                    || old.playing != playback.playing
+                    || old.toggle != playback.toggle
+                    || old.previous != playback.previous
+                    || old.next != playback.next
+                    || old.seek != playback.seek
+            });
         let mut reported = playback.clock;
         let projected = self.position(reported.anchor);
         let aura = self.mode == Mode::Aura;
@@ -376,7 +363,9 @@ impl State {
                 Action::Seek => Control::Seek(seek.unwrap_or(0)),
                 _ => return,
             };
-            bridge.command(playback, command);
+            if !bridge.command(playback, command) {
+                self.error = Some("Player busy. Try again shortly.".into());
+            }
         } else if !self.live() {
             let position = self.position(now);
             let playing = self.playing(now);
@@ -439,7 +428,7 @@ impl State {
         self.scene_from = self.scene_progress(now);
         self.scene_changed = now;
         let returning = self.mode.immersive() && !mode.immersive();
-        if matches!(self.mode, Mode::Space | Mode::Aura) {
+        if matches!(self.mode, Mode::Space | Mode::Aura | Mode::Constellation) {
             if let Some(local) = &mut self.local {
                 local.timeline.clear_style_cues();
             }
@@ -457,9 +446,6 @@ impl State {
         if mode == Mode::Aura {
             self.snap_position = Some(self.position(now));
         }
-        if mode.aura_background(self.appearance.background) {
-            self.request_palette();
-        }
         if returning {
             self.dock.hide_after = Some(now + std::time::Duration::from_secs(2));
         } else if mode.immersive() {
@@ -475,7 +461,7 @@ impl State {
                     "Waiting for playback",
                     "Desktop player",
                     "",
-                    "PhoneDeck bridge",
+                    "Desktop audio",
                 ),
                 |p| {
                     (
@@ -506,7 +492,7 @@ impl State {
         } else if self.playback.is_some() {
             "Live playback"
         } else {
-            "PhoneDeck"
+            "Desktop audio"
         };
         Frame {
             artwork: self.cover.as_deref().map(|bytes| ("", bytes)).or_else(|| {
@@ -515,13 +501,7 @@ impl State {
                     .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
             }),
             mode: self.mode,
-            appearance: Appearance {
-                font: match (self.mode, self.appearance.font) {
-                    (Mode::Constellation, view::LyricFont::Default) => view::LyricFont::NewYork,
-                    (_, font) => font,
-                },
-                ..self.appearance
-            },
+            appearance: self.appearance,
             dock_visibility: self.dock.visibility(now, self.reduced),
             scene_progress: self.scene_progress(now),
             live: self.live(),
@@ -542,7 +522,7 @@ impl State {
             focus: self.focus.filter(|&action| self.enabled(action)),
             reduced: self.reduced,
             snap_position: self.snap_position,
-            palette: self.palette.unwrap_or((0xe10600, 0xc8920a)),
+
             toggle: self.enabled(Action::Toggle),
             previous: self.enabled(Action::Prev),
             next: self.enabled(Action::Next),
@@ -606,22 +586,14 @@ impl State {
                 line_motion: moving.then_some(position / self.mode.frame_ms()),
             });
         }
-        let index = timeline
-            .lines
-            .partition_point(|line| line.start <= position);
-        let line = index.checked_sub(1).map(|i| &timeline.lines[i]);
-        let word = line.map(|line| line.words.partition_point(|word| word.at <= position));
-        let moving = !self.reduced
-            && line.is_some_and(|line| {
-                let latest = word
-                    .and_then(|count| count.checked_sub(1))
-                    .map_or(line.start, |i| line.words[i].at);
-                position.saturating_sub(latest) < view::BOUNCE_MS
-            });
+        let stars = timeline.stars();
+        let count = stars.partition_point(|cue| cue.at <= position);
+        let latest = stars[..count].last();
+        let moving = !self.reduced && latest.is_some_and(|cue| position - cue.at < view::STAR_MS);
         Some(LyricVisual {
-            index,
+            index: latest.map_or(usize::MAX, |cue| cue.line),
             line_motion: moving.then_some(position / self.mode.frame_ms()),
-            word,
+            word: latest.map(|cue| cue.word + 1),
         })
     }
 
@@ -655,6 +627,13 @@ impl State {
             if let Some(next) = tokens.get(AuraToken::active(tokens, position)) {
                 delay = delay.min(next.at.ceil() as u64 - position);
             }
+        } else if let Some(timeline) = timeline
+            && self.mode == Mode::Constellation
+        {
+            let stars = timeline.stars();
+            if let Some(next) = stars.get(stars.partition_point(|cue| cue.at <= position)) {
+                delay = delay.min(next.at - position);
+            }
         } else if let Some(timeline) = timeline {
             let upcoming = timeline
                 .lines
@@ -664,11 +643,7 @@ impl State {
             }
             if let Some((_, line)) = timeline.at(position) {
                 delay = delay.min(line.end - position);
-                let beats = if self.mode != Mode::Constellation {
-                    line.beats()
-                } else {
-                    &line.words
-                };
+                let beats = line.beats();
                 let word = beats.partition_point(|word| word.at <= position);
                 if let Some(next) = beats.get(word) {
                     delay = delay.min(next.at - position);
@@ -745,10 +720,13 @@ impl App {
         self.last_scene_progress = scene_progress;
         let scene_target = if self.state.mode.immersive() { 1. } else { 0. };
         let scene_moving = scene_progress != scene_target;
+        // Keep the existing transport accessible in every windowed scene.
+        let pinned = !self.fullscreen() || !self.state.playing(now);
         let dock = &mut self.state.dock;
         dock.update(
             now,
-            self.state.focus.is_some_and(Action::is_playback)
+            pinned
+                || self.state.focus.is_some_and(Action::is_playback)
                 || self.state.pressed.is_some_and(Action::is_playback),
             self.state.reduced,
         );
@@ -848,7 +826,8 @@ impl App {
             .flatten()
             .min();
         if let Some(delay) = delay.filter(|_| self.visible) {
-            self.timer = unsafe { g_timeout_add(delay, redraw, ptr::null_mut()) };
+            // Group tightly spaced cues into one update at display cadence.
+            self.timer = unsafe { g_timeout_add(delay.max(16), redraw, ptr::null_mut()) };
         }
     }
 
@@ -943,9 +922,6 @@ impl App {
             }
             Action::Background(choice) => {
                 self.state.appearance.background = choice;
-                if self.state.mode == Mode::Constellation {
-                    self.state.request_palette();
-                }
             }
             Action::Font(choice) => self.state.appearance.font = choice,
             Action::Artwork => {
@@ -1284,7 +1260,7 @@ extern "C" fn motion(_: Handle, x: f64, y: f64, _: Handle) {
             }
         }
         let dock = &mut app.state.dock;
-        let threshold = if dock.open { 83. } else { 7. };
+        let threshold = view::FOOTER_HEIGHT;
         let inside =
             x >= 0. && x < f64::from(w) && y >= f64::from(h) - threshold && y < f64::from(h);
         let moved_dock = inside != dock.pointer_inside;
@@ -1497,7 +1473,7 @@ fn run(state: State) -> Result<(), String> {
 
 fn launch() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
-    let mut port = DEFAULT_PORT;
+    let mut online = true;
     let mut live = None;
     let mut reduced = false;
     let mut mode = Mode::default();
@@ -1514,13 +1490,7 @@ fn launch() -> Result<(), String> {
             Some("--pop") => mode = Mode::Pop,
             Some("--poster") => mode = Mode::Poster,
             Some("--space") => mode = Mode::Space,
-            Some("--port") => {
-                port = args
-                    .next()
-                    .and_then(|arg| arg.to_str()?.parse::<u16>().ok())
-                    .filter(|&port| port != 0)
-                    .ok_or("--port needs a number from 1 to 65535.")?;
-            }
+            Some("--offline") => online = false,
             Some("--lrc") => {
                 local = Some(PathBuf::from(
                     args.next().ok_or("--lrc needs a file path.")?,
@@ -1536,7 +1506,7 @@ fn launch() -> Result<(), String> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Auxora — kinetic lyrics for the Linux desktop\n\nUsage: auxora [--live] [--port PORT] [--lrc FILE] [--cover IMAGE] [--constellation | --space | --poster | --pop | --orbit | --aura] [--reduce-motion]\n       auxora --snapshot FILE.png [--constellation | --space | --poster | --pop | --orbit | --aura]\n\nSpace  Play/pause     ←/→  Seek 5 seconds     F11  Fullscreen\nCtrl+O Open LRC       M    Appearance menu"
+                    "Auxora — kinetic lyrics for the Linux desktop\n\nUsage: auxora [--live] [--offline] [--lrc FILE] [--cover IMAGE] [--constellation | --space | --poster | --pop | --orbit | --aura] [--reduce-motion]\n       auxora --snapshot FILE.png [--constellation | --space | --poster | --pop | --orbit | --aura]\n\nSpace  Play/pause     ←/→  Seek 5 seconds     F11  Fullscreen\nCtrl+O Open LRC       M    Appearance menu"
                 );
                 return Ok(());
             }
@@ -1549,12 +1519,21 @@ fn launch() -> Result<(), String> {
         }
     }
     view::register_lyric_fonts();
-    let mut state = State::new(port, reduced);
+    let mut state = State::new(reduced);
     state.show_scene(mode, Instant::now());
     state.scene_from = f64::from(mode.immersive());
     if let Some(path) = cover {
-        let bytes =
-            std::fs::read(&path).map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|file| {
+                file.take(view::MAX_COVER as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+        if bytes.len() > view::MAX_COVER {
+            return Err("Cover exceeds 15 MiB.".into());
+        }
         if !view::valid_cover(&bytes) {
             return Err(format!("Cannot decode cover image {}.", path.display()));
         }
@@ -1588,7 +1567,7 @@ fn launch() -> Result<(), String> {
         g_setenv(c"GSK_RENDERER".as_ptr(), c"cairo".as_ptr(), 0);
     }
     if live.unwrap_or(local.is_none()) {
-        state.connect_live();
+        state.connect_live(online);
     }
     if let Some(path) = local {
         state.load(&path)?;
@@ -1613,7 +1592,7 @@ mod style_tests {
 
     #[test]
     fn switching_styles_isolates_backgrounds_and_deadlines() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         let now = state.clock.anchor;
         state.clock.duration = 5000;
         state.clock.rate = 1.;
@@ -1660,13 +1639,39 @@ mod style_tests {
     }
 
     #[test]
+    fn aura_and_constellation_schedule_estimated_and_explicit_beats() {
+        let mut state = State::new(true);
+        state.online = Some(Timeline::new(
+            vec![Line::new(0, 3000, "one two three".into(), vec![])],
+            3000,
+        ));
+        state.clock.duration = 3000;
+        state.clock.rate = 1.;
+        let base = state.clock.anchor;
+        let at = |ms| base + std::time::Duration::from_millis(ms);
+        state.mode = Mode::Aura;
+        assert_eq!(state.next_redraw(at(990), false), Some(10));
+        for (ms, count) in [(999, 1), (1000, 2), (2500, 3), (10, 1)] {
+            assert_eq!(state.lyric_visual(at(ms)).unwrap().index, count);
+        }
+        state.mode = Mode::Constellation;
+        assert_eq!(state.next_redraw(at(990), false), Some(10));
+        assert_eq!(state.lyric_visual(at(2500)).unwrap().word, Some(3));
+        state.online = Timeline::parse("[00:00]<00:00>one <00:01>two <00:02>three", Some(3000));
+        assert_eq!(state.next_redraw(at(990), false), Some(10));
+        for (ms, count) in [(999, 1), (1000, 2), (2500, 3), (10, 1)] {
+            assert_eq!(state.lyric_visual(at(ms)).unwrap().word, Some(count));
+        }
+    }
+
+    #[test]
     fn constellation_default_is_local_to_the_mode() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         let now = state.clock.anchor;
         state.mode = Mode::Constellation;
         assert_eq!(
             state.frame(now, false).appearance.font,
-            view::LyricFont::NewYork
+            view::LyricFont::Default
         );
         state.mode = Mode::Space;
         assert_eq!(
@@ -1683,7 +1688,7 @@ mod style_tests {
 
     #[test]
     fn aura_stops_text_after_landing_and_snaps_on_seek() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         state.mode = Mode::Aura;
         state.online = Some(Timeline::new(
             vec![Line::new(
@@ -1715,7 +1720,7 @@ mod style_tests {
 
     #[test]
     fn orbit_wakes_for_fast_cues_and_stops_when_paused() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         state.mode = Mode::Orbit;
         state.online = Some(Timeline::new(
             vec![Line::new(0, 1000, "one two".into(), vec![])],
@@ -1737,7 +1742,7 @@ mod style_tests {
 
     #[test]
     fn pop_sleeps_until_cues_or_fade_and_ignores_liquid_timer() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         state.mode = Mode::Pop;
         state.appearance.background = Background::Liquid;
         state.online = Some(Timeline::new(
@@ -1757,7 +1762,7 @@ mod style_tests {
 
     #[test]
     fn poster_sleeps_between_beats_and_clears_at_breaks() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         state.mode = Mode::Poster;
         let line = Line::new(100, 2100, "夜  sky".into(), vec![]);
         assert_eq!(&line.text[line.beats()[1].bytes.clone()], "sky");
@@ -1775,7 +1780,7 @@ mod style_tests {
 
     #[test]
     fn rapid_poster_uses_exact_onsets_even_after_a_seek() {
-        let mut state = State::new(8765, false);
+        let mut state = State::new(false);
         state.mode = Mode::Poster;
         let line = Line::new(
             0,
@@ -1809,7 +1814,7 @@ mod style_tests {
 
     #[test]
     fn reduced_poster_preserves_simultaneous_cues() {
-        let mut state = State::new(8765, true);
+        let mut state = State::new(true);
         state.mode = Mode::Poster;
         let line = Line::new(
             0,
