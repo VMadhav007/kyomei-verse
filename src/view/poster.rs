@@ -29,7 +29,6 @@ fn page_for(beats: &[Word], count: usize) -> std::ops::Range<usize> {
         start = end;
     }
 }
-const PINK: u32 = 0xff81af;
 const WHITE: u32 = 0xfff2ff;
 
 struct Tile {
@@ -39,7 +38,6 @@ struct Tile {
     x: f64,
     y: f64,
     scale: f64,
-    boxed: bool,
     outline: bool,
 }
 
@@ -96,7 +94,6 @@ impl Renderer {
                     x: 0.,
                     y: 0.,
                     scale: 1.,
-                    boxed: false,
                     outline: false,
                 }
             })
@@ -166,7 +163,6 @@ impl Renderer {
                 tile.x *= scale;
                 tile.y = y + tile.y * scale;
                 tile.scale *= scale;
-                tile.boxed = !headline && i + 1 == hero && tile.face == 6 && range.len() > 1;
                 tile.outline = n <= 4 && i == 1 && tile.face == 6;
             }
             y += height * scale + 29.;
@@ -176,7 +172,7 @@ impl Renderer {
             ranges: beats.iter().map(|b| b.bytes.clone()).collect(),
             tiles,
             height: y - 29.,
-            width: if (2..=3).contains(&n) { 1000. } else { widest },
+            width: widest,
         }
     }
 
@@ -206,37 +202,10 @@ impl Renderer {
             );
             cairo_scale(c.0, scale, scale);
             cairo_transform(c.0, &[1., 0., -0.15, 1., plan.height * 0.075, 0.]);
-            // The opening bar holds the rest of the first row while
-            // the next words land on the row beneath it.
-            if !f.reduced && (2..=3).contains(&beats.len()) {
-                let first = &plan.tiles[0];
-                let left = first.ink[2] as f64 * first.scale + 28.;
-                if left < 920. {
-                    c.panel(
-                        Rect::new(left, 0., 1000. - left, first.ink[3] as f64 * first.scale),
-                        0.,
-                        rgba(PINK, 0.82 * f.scene_progress),
-                        None,
-                    );
-                }
-            }
             for (i, (tile, beat)) in plan.tiles.iter().zip(beats).enumerate() {
                 let w = tile.ink[2] as f64 * tile.scale;
                 let h = tile.ink[3] as f64 * tile.scale;
-                let alpha = f.scene_progress;
                 if beat.at > f.position {
-                    if !f.reduced
-                        && i == count - page
-                        && beats.len() <= 4
-                        && (i > 1 || beats.len() == 4)
-                    {
-                        c.panel(
-                            Rect::new(tile.x, tile.y, w, h),
-                            0.,
-                            rgba(PINK, 0.82 * alpha),
-                            None,
-                        );
-                    }
                     break;
                 }
                 let duration = if !f.reduced && page + i + 1 == count {
@@ -250,32 +219,23 @@ impl Renderer {
                 } else {
                     0.
                 };
-                let opacity = alpha;
+                let opacity = f.scene_progress;
                 c.saved(|| {
                     cairo_translate(c.0, tile.x + w * 0.5, tile.y + h * 0.5);
                     let zoom = 1. + drift * 0.045;
                     cairo_scale(c.0, zoom, zoom);
-                    if tile.boxed {
-                        c.panel(
-                            Rect::new(-w * 0.5 - 9., -h * 0.5 - 5., w + 18., h + 10.),
-                            0.,
-                            rgba(PINK, opacity),
-                            None,
-                        );
-                    }
                     cairo_scale(c.0, tile.scale, tile.scale);
                     let x = -(tile.ink[0] as f64) - tile.ink[2] as f64 * 0.5;
                     let y = -(tile.ink[1] as f64) - tile.ink[3] as f64 * 0.5;
                     let layout = self.layout(&tile.text, Type::new(tile.face, 128, INK));
-                    if tile.outline && !tile.boxed {
+                    if tile.outline {
                         c.source(rgba(WHITE, opacity));
                         layout.append_outline(c, x, y);
                         cairo_set_line_width(c.0, 3.5);
                         cairo_set_line_join(c.0, 1);
                         cairo_stroke(c.0);
                     } else {
-                        let color = if tile.boxed { 0x220f24 } else { WHITE };
-                        layout.kinetic(c, x, y, rgba(color, opacity));
+                        layout.kinetic(c, x, y, rgba(WHITE, opacity));
                     }
                 });
             }

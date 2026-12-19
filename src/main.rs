@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod bridge;
 mod native;
 mod timeline;
@@ -7,6 +9,7 @@ use bridge::{Bridge, Control, Event, Playback};
 use native::*;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, OsStr, c_int, c_uint};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -35,14 +38,13 @@ struct LyricVisual {
 }
 
 const SCENE_ANIMATION: std::time::Duration = std::time::Duration::from_millis(240);
-const DOCK_ANIMATION: std::time::Duration = std::time::Duration::from_millis(160);
-const DOCK_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(420);
+const DOCK_ANIMATION: std::time::Duration = std::time::Duration::from_millis(340);
+const DOCK_HIDE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Dock {
     from: f64,
     open: bool,
     changed: Instant,
-    pointer_inside: bool,
     hide_after: Option<Instant>,
 }
 
@@ -52,7 +54,6 @@ impl Dock {
             from: 1.,
             open: true,
             changed: now,
-            pointer_inside: false,
             hide_after: None,
         }
     }
@@ -68,10 +69,17 @@ impl Dock {
         self.from + (target - self.from) * (t * t * (3. - 2. * t))
     }
 
+    fn reveal(&mut self, now: Instant) {
+        self.hide_after = Some(now + DOCK_HIDE_DELAY);
+    }
+
+    fn sliding(&self, now: Instant) -> bool {
+        self.from != f64::from(self.open)
+            && now.saturating_duration_since(self.changed) < DOCK_ANIMATION
+    }
+
     fn update(&mut self, now: Instant, keep_open: bool, reduced: bool) {
-        let show = self.pointer_inside
-            || keep_open
-            || self.hide_after.is_some_and(|deadline| now < deadline);
+        let show = keep_open || self.hide_after.is_some_and(|deadline| now < deadline);
         if self.open != show {
             self.from = self.visibility(now, reduced);
             self.open = show;
@@ -83,10 +91,12 @@ impl Dock {
 struct State {
     mode: Mode,
     scene_from: f64,
+    tab_from: f64,
     scene_changed: Instant,
     appearance: Appearance,
     backgrounds: [Background; 3],
     dock: Dock,
+    header: Dock,
     local: Option<LocalLyrics>,
     online: Option<Timeline>,
     playback: Option<Box<Playback>>,
@@ -115,10 +125,12 @@ impl State {
             mode: Mode::default(),
             snap_position: None,
             scene_from: 0.,
+            tab_from: 0.,
             scene_changed: clock.anchor,
             appearance: Appearance::default(),
             backgrounds: [Background::Album, Background::Album, Background::Liquid],
             dock: Dock::new(clock.anchor),
+            header: Dock::new(clock.anchor),
             local: None,
             online: None,
             playback: None,
@@ -334,7 +346,7 @@ impl State {
 
     fn enabled(&self, action: Action) -> bool {
         if action == Action::Artwork {
-            return true;
+            return self.mode != Mode::Poster;
         }
         if !self.live() {
             return true;
@@ -356,8 +368,7 @@ impl State {
         let now = Instant::now();
         if let (Some(bridge), Some(playback)) = (&self.bridge, &self.playback) {
             let command = match action {
-                Action::Toggle if playback.playing => Control::Pause,
-                Action::Toggle => Control::Play,
+                Action::Toggle => Control::Toggle,
                 Action::Prev => Control::Previous,
                 Action::Next => Control::Next,
                 Action::Seek => Control::Seek(seek.unwrap_or(0)),
@@ -421,13 +432,26 @@ impl State {
         self.scene_from + (target - self.scene_from) * (t * t * (3. - 2. * t))
     }
 
+    fn tab_position(&self, now: Instant) -> f64 {
+        let target = self.mode.tab_index();
+        let t = now
+            .saturating_duration_since(self.scene_changed)
+            .as_secs_f64()
+            / 0.21;
+        if self.reduced || t >= 1. {
+            return target;
+        }
+        target + (self.tab_from - target) * (1. - t).powi(3)
+    }
+
     fn show_scene(&mut self, mode: Mode, now: Instant) {
         if self.mode == mode {
             return;
         }
+        self.tab_from = self.tab_position(now);
         self.scene_from = self.scene_progress(now);
         self.scene_changed = now;
-        let returning = self.mode.immersive() && !mode.immersive();
+
         if matches!(self.mode, Mode::Space | Mode::Aura | Mode::Constellation) {
             if let Some(local) = &mut self.local {
                 local.timeline.clear_style_cues();
@@ -445,11 +469,6 @@ impl State {
         self.mode = mode;
         if mode == Mode::Aura {
             self.snap_position = Some(self.position(now));
-        }
-        if returning {
-            self.dock.hide_after = Some(now + std::time::Duration::from_secs(2));
-        } else if mode.immersive() {
-            self.dock.hide_after = None;
         }
     }
 
@@ -483,17 +502,6 @@ impl State {
             ("Waiting for playback", "", "", "")
         };
         let timeline = self.selected_timeline();
-        let status = if timeline.is_some() && !playing {
-            "Paused"
-        } else if timeline.is_some_and(|t| t.word_synced) {
-            "Word sync"
-        } else if timeline.is_some() {
-            "Line sync"
-        } else if self.playback.is_some() {
-            "Live playback"
-        } else {
-            "Desktop audio"
-        };
         Frame {
             artwork: self.cover.as_deref().map(|bytes| ("", bytes)).or_else(|| {
                 self.artwork
@@ -502,6 +510,7 @@ impl State {
             }),
             mode: self.mode,
             appearance: self.appearance,
+            header_visibility: self.header.visibility(now, self.reduced),
             dock_visibility: self.dock.visibility(now, self.reduced),
             scene_progress: self.scene_progress(now),
             live: self.live(),
@@ -511,7 +520,7 @@ impl State {
             artist,
             album,
             source,
-            status,
+            tab_position: self.tab_position(now),
             message: self.error.as_deref().unwrap_or(self.message),
             notice: self.error.as_deref(),
             timeline,
@@ -676,11 +685,16 @@ struct App {
     trail: Handle,
     lyrics: Handle,
     progress: Handle,
+    header_layer: Handle,
+    last_tab: f64,
+    menu_allocated: bool,
     was_playing: bool,
     last_lyric: Option<LyricVisual>,
     last_progress: Instant,
     scrub_position: Option<u64>,
     last_dock_visibility: f64,
+    last_header_visibility: f64,
+    was_fullscreen: bool,
     last_scene_progress: f64,
     last_background_frame: Option<u64>,
     main_loop: Handle,
@@ -712,6 +726,11 @@ impl App {
         Geometry::new(width, height, self.state.appearance.menu_open)
             .with_dock(self.state.dock.visibility(now, self.state.reduced))
             .with_scene(self.state.scene_progress(now))
+            .for_mode(self.state.mode)
+            .with_header(
+                self.state.header.visibility(now, self.state.reduced),
+                self.state.scene_progress(now),
+            )
     }
 
     fn repaint_motion(&mut self, now: Instant, force: bool) {
@@ -720,32 +739,51 @@ impl App {
         self.last_scene_progress = scene_progress;
         let scene_target = if self.state.mode.immersive() { 1. } else { 0. };
         let scene_moving = scene_progress != scene_target;
-        // Keep the existing transport accessible in every windowed scene.
-        let pinned = !self.fullscreen() || !self.state.playing(now);
+        let fullscreen = self.fullscreen();
+        if fullscreen != self.was_fullscreen {
+            self.was_fullscreen = fullscreen;
+            self.state.header.reveal(now);
+            self.state.dock.reveal(now);
+        }
+        let active = [self.state.focus, self.state.pressed];
+        let reduced = self.state.reduced;
+        let tab = self.state.tab_position(now);
+        let header = &mut self.state.header;
         let dock = &mut self.state.dock;
+        header.update(
+            now,
+            !fullscreen
+                || self.state.appearance.menu_open
+                || active.into_iter().flatten().any(|a| !a.is_playback()),
+            reduced,
+        );
         dock.update(
             now,
-            pinned
-                || self.state.focus.is_some_and(Action::is_playback)
-                || self.state.pressed.is_some_and(Action::is_playback),
-            self.state.reduced,
+            !fullscreen || active.into_iter().flatten().any(Action::is_playback),
+            reduced,
         );
-        let sliding = !self.state.reduced
-            && dock.from != f64::from(dock.open)
-            && now.saturating_duration_since(dock.changed) < DOCK_ANIMATION;
-        let visibility = dock.visibility(now, self.state.reduced);
-        let stage_resize = matches!(self.state.mode, Mode::Pop | Mode::Orbit | Mode::Aura)
-            && (visibility == 0.) != (self.last_dock_visibility == 0.);
+        let sliding = !reduced && (header.sliding(now) || dock.sliding(now));
+        let top = header.visibility(now, reduced);
+        let tab_moving = tab != self.state.mode.tab_index();
+        let redraw_header = top != self.last_header_visibility || tab != self.last_tab;
+        self.last_tab = tab;
+        if self.menu_allocated != self.state.appearance.menu_open {
+            self.menu_allocated = self.state.appearance.menu_open;
+            unsafe {
+                gtk_widget_queue_allocate(self.area);
+            }
+        }
+        self.last_header_visibility = top;
+        let visibility = dock.visibility(now, reduced);
         let redraw_dock = visibility != self.last_dock_visibility;
         self.last_dock_visibility = visibility;
-        let dock_delay = if sliding {
-            Some(16)
-        } else {
-            dock.hide_after
-                .filter(|&deadline| deadline > now)
-                .map(|deadline| (deadline - now).as_millis().max(1) as u32)
-        };
-        let progress_visible = scene_progress < 1. || visibility > 0.;
+        let dock_delay = [header.hide_after, dock.hide_after]
+            .into_iter()
+            .flatten()
+            .filter(|&deadline| fullscreen && deadline > now)
+            .min()
+            .map(|deadline| (deadline - now).as_millis().max(1) as u32);
+        let progress_visible = visibility > 0.;
         let lyric = self.state.lyric_visual(now);
         if self.state.mode == Mode::Aura
             && let (Some(snap), Some(timeline), Some(visual)) = (
@@ -768,11 +806,12 @@ impl App {
             self.last_background_frame = background_frame;
             let fullscreen_space = self.state.mode == Mode::Space && self.fullscreen();
             let lyric_changed = lyric != self.last_lyric;
-            if redraw_dock
-                || redraw_scene
-                || redraw_background
-                || (fullscreen_space && lyric_changed)
-            {
+            if force || redraw_header || redraw_scene {
+                unsafe {
+                    gtk_widget_queue_draw(self.header_layer);
+                }
+            }
+            if redraw_scene || redraw_background || (fullscreen_space && lyric_changed) {
                 unsafe {
                     gtk_widget_queue_draw(self.chrome);
                 }
@@ -784,7 +823,7 @@ impl App {
             {
                 unsafe { gtk_widget_queue_draw(self.trail) };
             }
-            if force || redraw_scene || stage_resize || lyric_changed {
+            if force || redraw_scene || lyric_changed {
                 self.lyric_time = now;
                 self.last_lyric = lyric;
                 // Clear the old overlay on a mode or fullscreen change.
@@ -811,7 +850,7 @@ impl App {
             }
         }
         self.stop_timer();
-        let animating = scene_moving || sliding;
+        let animating = scene_moving || sliding || tab_moving;
         if self.visible && animating {
             if self.tick == 0 {
                 self.tick = unsafe {
@@ -832,7 +871,9 @@ impl App {
     }
 
     fn layer(&self, widget: Handle) -> MotionLayer {
-        if widget == self.trail {
+        if widget == self.header_layer {
+            MotionLayer::Header
+        } else if widget == self.trail {
             MotionLayer::Trail
         } else if widget == self.lyrics {
             MotionLayer::Lyrics
@@ -894,6 +935,9 @@ impl App {
 
     fn perform(&mut self, action: Action, seek: Option<u64>) {
         let menu_was_open = self.state.appearance.menu_open;
+        if action.is_playback() {
+            self.state.dock.reveal(Instant::now());
+        }
         match action {
             Action::Fullscreen => unsafe {
                 if self.fullscreen() {
@@ -949,7 +993,16 @@ impl App {
         if menu_was_open && !self.state.appearance.menu_open && self.state.focus.is_some() {
             self.state.focus = Some(Action::Menu);
         }
-        self.repaint();
+        if action.is_playback() && self.state.live() && !menu_was_open && self.state.error.is_none()
+        {
+            // The player confirms the new position asynchronously. Only release the button now.
+            unsafe {
+                gtk_widget_queue_draw(self.progress);
+            }
+            self.repaint_motion(Instant::now(), false);
+        } else {
+            self.repaint();
+        }
     }
 
     fn open_dialog(&mut self) {
@@ -1055,7 +1108,7 @@ extern "C" fn draw_motion(widget: Handle, cr: Handle, _: c_int, _: c_int, _: Han
                 Instant::now()
             }
             MotionLayer::Lyrics | MotionLayer::Trail => app.lyric_time,
-            MotionLayer::Progress => Instant::now(),
+            MotionLayer::Progress | MotionLayer::Header => Instant::now(),
         };
         let mut frame = app.state.frame(now, app.fullscreen());
         if matches!(layer, MotionLayer::Progress)
@@ -1091,6 +1144,10 @@ extern "C" fn close(_: Handle, _: Handle) -> c_int {
     1
 }
 
+extern "C" fn fullscreen_changed(_: Handle, _: Handle, _: Handle) {
+    with_app(App::repaint);
+}
+
 extern "C" fn surface_state(surface: Handle, _: Handle, _: Handle) {
     with_app(|app| {
         app.visible = unsafe { gdk_toplevel_get_state(surface) & 1 == 0 };
@@ -1115,7 +1172,11 @@ extern "C" fn file_response(dialog: Handle, response: c_int, _: Handle) {
                 if raw.is_null() {
                     None
                 } else {
-                    let path = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(raw).to_bytes()));
+                    let name = CStr::from_ptr(raw);
+                    #[cfg(unix)]
+                    let path = PathBuf::from(OsStr::from_bytes(name.to_bytes()));
+                    #[cfg(windows)]
+                    let path = PathBuf::from(name.to_string_lossy().as_ref());
                     g_free(raw.cast());
                     Some(path)
                 }
@@ -1206,8 +1267,17 @@ extern "C" fn pressed(gesture: Handle, _: c_int, x: f64, y: f64, _: Handle) {
         if app.state.pressed.is_some() {
             app.state.hover = app.state.pressed;
         }
-        if old_focus.is_some() || app.state.pressed.is_some() {
+        if old_focus.is_some() || app.state.pressed == Some(Action::Artwork) {
             app.repaint();
+        } else if let Some(action) = app.state.pressed {
+            unsafe {
+                gtk_widget_queue_draw(if action.is_playback() {
+                    app.progress
+                } else {
+                    app.header_layer
+                });
+            }
+            app.repaint_motion(Instant::now(), false);
         }
         if app.fullscreen() || hit.is_some() {
             return;
@@ -1259,14 +1329,15 @@ extern "C" fn motion(_: Handle, x: f64, y: f64, _: Handle) {
                 gtk_widget_queue_draw(app.progress);
             }
         }
-        let dock = &mut app.state.dock;
-        let threshold = view::FOOTER_HEIGHT;
-        let inside =
-            x >= 0. && x < f64::from(w) && y >= f64::from(h) - threshold && y < f64::from(h);
-        let moved_dock = inside != dock.pointer_inside;
-        if moved_dock {
-            dock.pointer_inside = inside;
-            dock.hide_after = (!inside).then(|| Instant::now() + DOCK_HIDE_DELAY);
+        let inside = app.fullscreen() && x >= 0. && x < w as f64 && y >= 0. && y < h as f64;
+        let top = inside && y < TITLE_BAR_HEIGHT;
+        let bottom = inside && y >= h as f64 - view::FOOTER_HEIGHT;
+        let now = Instant::now();
+        if top {
+            app.state.header.reveal(now);
+        }
+        if bottom {
+            app.state.dock.reveal(now);
         }
         let hover = app
             .input_geometry(w, h)
@@ -1286,11 +1357,15 @@ extern "C" fn motion(_: Handle, x: f64, y: f64, _: Handle) {
                 );
             }
         }
-        if moved_dock || hover_changed {
-            // Hover affects controls only. Preserve the retained lyric layers.
-            unsafe {
-                gtk_widget_queue_draw(app.chrome);
-                gtk_widget_queue_draw(app.progress);
+        if top || bottom || hover_changed {
+            if hover_changed {
+                unsafe {
+                    gtk_widget_queue_draw(app.header_layer);
+                    gtk_widget_queue_draw(app.progress);
+                    if app.state.mode == Mode::Sleeve {
+                        gtk_widget_queue_draw(app.chrome);
+                    }
+                }
             }
             app.repaint_motion(Instant::now(), false);
         }
@@ -1347,8 +1422,7 @@ fn run(state: State) -> Result<(), String> {
         g_set_application_name(c"Auxora".as_ptr());
         if gtk_init_check() == 0 {
             return Err(
-                "Couldn’t open a desktop display. Run Auxora from your Linux desktop session."
-                    .into(),
+                "Couldn’t open a desktop display. Run Auxora from your desktop session.".into(),
             );
         }
         let window = gtk_window_new();
@@ -1357,6 +1431,7 @@ fn run(state: State) -> Result<(), String> {
         let trail = gtk_drawing_area_new();
         let lyrics = gtk_drawing_area_new();
         let progress = gtk_drawing_area_new();
+        let header_layer = gtk_drawing_area_new();
         let main_loop = g_main_loop_new(ptr::null_mut(), 0);
         gtk_window_set_title(window, c"Auxora".as_ptr());
         gtk_window_set_default_size(window, WIDTH, HEIGHT);
@@ -1365,7 +1440,7 @@ fn run(state: State) -> Result<(), String> {
         gtk_window_set_child(window, area);
         gtk_overlay_set_child(area, chrome);
         gtk_drawing_area_set_draw_func(chrome, draw_chrome, ptr::null_mut(), None);
-        for layer in [trail, lyrics, progress] {
+        for layer in [trail, lyrics, progress, header_layer] {
             gtk_drawing_area_set_draw_func(layer, draw_motion, ptr::null_mut(), None);
             gtk_widget_set_can_target(layer, 0);
             gtk_overlay_add_overlay(area, layer);
@@ -1375,6 +1450,12 @@ fn run(state: State) -> Result<(), String> {
             c"get-child-position",
             place_layer,
             extern "C" fn(Handle, Handle, *mut Allocation, Handle) -> c_int
+        );
+        connect!(
+            window,
+            c"notify::fullscreened",
+            fullscreen_changed,
+            extern "C" fn(Handle, Handle, Handle)
         );
         connect!(
             window,
@@ -1436,11 +1517,16 @@ fn run(state: State) -> Result<(), String> {
             trail,
             lyrics,
             progress,
+            header_layer,
+            last_tab: 0.,
+            menu_allocated: false,
             was_playing: false,
             last_lyric: None,
             last_progress: Instant::now(),
             scrub_position: None,
             last_dock_visibility: 0.,
+            last_header_visibility: 1.,
+            was_fullscreen: false,
             last_scene_progress: 0.,
             last_background_frame: None,
             main_loop,
@@ -1506,7 +1592,7 @@ fn launch() -> Result<(), String> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Auxora — kinetic lyrics for the Linux desktop\n\nUsage: auxora [--live] [--offline] [--lrc FILE] [--cover IMAGE] [--constellation | --space | --poster | --pop | --orbit | --aura] [--reduce-motion]\n       auxora --snapshot FILE.png [--constellation | --space | --poster | --pop | --orbit | --aura]\n\nSpace  Play/pause     ←/→  Seek 5 seconds     F11  Fullscreen\nCtrl+O Open LRC       M    Appearance menu"
+                    "Auxora — kinetic lyrics for Windows and Linux\n\nUsage: auxora [--live] [--offline] [--lrc FILE] [--cover IMAGE] [--constellation | --space | --poster | --pop | --orbit | --aura] [--reduce-motion]\n       auxora --snapshot FILE.png [--constellation | --space | --poster | --pop | --orbit | --aura]\n\nSpace  Play/pause     ←/→  Seek 5 seconds     F11  Fullscreen\nCtrl+O Open LRC       M    Appearance menu"
                 );
                 return Ok(());
             }
@@ -1522,6 +1608,7 @@ fn launch() -> Result<(), String> {
     let mut state = State::new(reduced);
     state.show_scene(mode, Instant::now());
     state.scene_from = f64::from(mode.immersive());
+    state.tab_from = mode.tab_index();
     if let Some(path) = cover {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -1540,7 +1627,11 @@ fn launch() -> Result<(), String> {
         state.cover = Some(bytes);
     }
     if let Some(path) = snapshot {
-        let path = CString::new(path.as_bytes()).map_err(|_| "Invalid snapshot path.")?;
+        #[cfg(unix)]
+        let bytes = path.as_bytes();
+        #[cfg(windows)]
+        let bytes = path.to_str().ok_or("Invalid snapshot path.")?.as_bytes();
+        let path = CString::new(bytes).map_err(|_| "Invalid snapshot path.")?;
         if let Some(path) = local {
             state.load(&path)?;
         } else {
@@ -1589,6 +1680,49 @@ fn main() -> std::process::ExitCode {
 mod style_tests {
     use super::*;
     use crate::timeline::Line;
+
+    #[test]
+    fn tab_switch_continues_from_current_pill_position() {
+        let mut state = State::new(false);
+        let start = state.clock.anchor;
+        state.show_scene(Mode::Aura, start);
+        let midway = start + std::time::Duration::from_millis(70);
+        let position = state.tab_position(midway);
+        assert!(position > 0. && position < Mode::Aura.tab_index());
+        state.show_scene(Mode::Poster, midway);
+        assert!((state.tab_position(midway) - position).abs() < 1e-9);
+        assert_eq!(
+            state.tab_position(midway + SCENE_ANIMATION),
+            Mode::Poster.tab_index()
+        );
+        state.reduced = true;
+        state.show_scene(Mode::Space, midway);
+        assert_eq!(state.tab_position(midway), Mode::Space.tab_index());
+    }
+
+    #[test]
+    fn edge_timeout_and_interrupted_transition() {
+        let start = Instant::now();
+        let mut edge = Dock::new(start);
+        edge.reveal(start);
+        let deadline = start + std::time::Duration::from_secs(5);
+        edge.update(deadline - std::time::Duration::from_millis(1), false, false);
+        assert!(edge.open);
+        edge.update(deadline, false, false);
+        assert!(!edge.open);
+        let midway = deadline + DOCK_ANIMATION / 2;
+        let before = edge.visibility(midway, false);
+        assert!((before - 0.5).abs() < 1e-6);
+        edge.reveal(midway);
+        edge.update(midway, false, false);
+        assert_eq!(edge.visibility(midway, false), before);
+        assert_eq!(edge.visibility(midway + DOCK_ANIMATION, false), 1.);
+        let later = midway + DOCK_HIDE_DELAY;
+        edge.update(later, true, true);
+        assert_eq!(edge.visibility(later, true), 1.);
+        edge.update(later, false, true);
+        assert_eq!(edge.visibility(later, true), 0.);
+    }
 
     #[test]
     fn switching_styles_isolates_backgrounds_and_deadlines() {

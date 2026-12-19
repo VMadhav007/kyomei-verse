@@ -263,8 +263,7 @@ impl Bus {
         let dest = CString::new(cmd.player.as_str()).ok()?;
         let mut args = ptr::null_mut();
         let method = match cmd.control {
-            Control::Play => c"Play",
-            Control::Pause => c"Pause",
+            Control::Toggle => c"PlayPause",
             Control::Previous => c"Previous",
             Control::Next => c"Next",
             Control::Seek(ms) => {
@@ -302,9 +301,9 @@ fn fixture_controls() {
         })
         .unwrap()
     };
-    send(Control::Pause);
+    send(Control::Toggle);
     assert_eq!(read().clock.rate, 0.);
-    send(Control::Play);
+    send(Control::Toggle);
     assert!(read().playing);
     send(Control::Seek(7777));
     assert_eq!(read().clock.position, 7777);

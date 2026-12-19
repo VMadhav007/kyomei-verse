@@ -35,6 +35,10 @@ class Player(dbus.service.Object):
         )
 
     @dbus.service.method(PLAYER)
+    def PlayPause(self):
+        self.status = "Paused" if self.status == "Playing" else "Playing"
+
+    @dbus.service.method(PLAYER)
     def Play(self):
         self.status = "Playing"
 

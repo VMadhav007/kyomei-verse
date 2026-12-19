@@ -1,4 +1,4 @@
-//! Small Linux ABI surface for the native GTK window and Cairo/Pango drawing.
+//! Small native ABI surface for the native GTK window and Cairo/Pango drawing.
 use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 
 pub type Handle = *mut c_void;
@@ -6,6 +6,7 @@ pub type DrawFn = extern "C" fn(Handle, Handle, c_int, c_int, Handle);
 pub type SourceFn = extern "C" fn(Handle) -> c_int;
 pub type DestroyFn = extern "C" fn(Handle);
 
+#[cfg(unix)]
 #[link(name = "libfontconfig.so.1", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     pub fn FcConfigGetCurrent() -> Handle;
@@ -20,7 +21,11 @@ pub struct Allocation {
     pub height: c_int,
 }
 
-#[link(name = "libgtk-4.so.1", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libgtk-4.so.1", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "gtk-4"))]
 unsafe extern "C" {
     pub fn gtk_init_check() -> c_int;
     pub fn gtk_window_new() -> Handle;
@@ -54,6 +59,7 @@ unsafe extern "C" {
         destroy: Option<DestroyFn>,
     ) -> c_uint;
     pub fn gtk_widget_remove_tick_callback(widget: Handle, id: c_uint);
+    pub fn gtk_widget_queue_allocate(widget: Handle);
     pub fn gtk_widget_queue_draw(widget: Handle);
     pub fn gtk_widget_set_cursor_from_name(widget: Handle, name: *const c_char);
     pub fn gtk_widget_get_native(widget: Handle) -> Handle;
@@ -100,7 +106,11 @@ unsafe extern "C" {
     pub fn gtk_file_filter_add_suffix(filter: Handle, suffix: *const c_char);
 }
 
-#[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "gobject-2.0"))]
 unsafe extern "C" {
     pub fn g_signal_connect_data(
         instance: Handle,
@@ -110,10 +120,15 @@ unsafe extern "C" {
         destroy: Option<unsafe extern "C" fn()>,
         flags: c_uint,
     ) -> usize;
+    pub fn g_object_ref(object: Handle) -> Handle;
     pub fn g_object_unref(object: Handle);
 }
 
-#[link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "glib-2.0"))]
 unsafe extern "C" {
     pub fn g_set_application_name(name: *const c_char);
     pub fn g_set_prgname(name: *const c_char);
@@ -128,12 +143,20 @@ unsafe extern "C" {
     pub fn g_free(ptr: Handle);
 }
 
-#[link(name = "libgio-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libgio-2.0.so.0", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "gio-2.0"))]
 unsafe extern "C" {
     pub fn g_file_get_path(file: Handle) -> *mut c_char;
 }
 
-#[link(name = "libcairo.so.2", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libcairo.so.2", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "cairo"))]
 unsafe extern "C" {
     pub fn cairo_save(cr: Handle);
     pub fn cairo_identity_matrix(cr: Handle);
@@ -155,6 +178,7 @@ unsafe extern "C" {
     pub fn cairo_set_line_join(cr: Handle, join: c_int);
     pub fn cairo_rectangle(cr: Handle, x: f64, y: f64, w: f64, h: f64);
     pub fn cairo_arc(cr: Handle, x: f64, y: f64, radius: f64, angle1: f64, angle2: f64);
+    pub fn cairo_curve_to(cr: Handle, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64);
     pub fn cairo_move_to(cr: Handle, x: f64, y: f64);
     pub fn cairo_line_to(cr: Handle, x: f64, y: f64);
     pub fn cairo_close_path(cr: Handle);
@@ -201,18 +225,26 @@ unsafe extern "C" {
     pub fn cairo_destroy(cr: Handle);
 }
 
-#[link(
-    name = "libpangocairo-1.0.so.0",
-    kind = "dylib",
-    modifiers = "+verbatim"
+#[cfg_attr(
+    unix,
+    link(
+        name = "libpangocairo-1.0.so.0",
+        kind = "dylib",
+        modifiers = "+verbatim"
+    )
 )]
+#[cfg_attr(windows, link(name = "pangocairo-1.0"))]
 unsafe extern "C" {
     pub fn pango_cairo_font_map_get_default() -> Handle;
     pub fn pango_cairo_layout_path(cr: Handle, layout: Handle);
     pub fn pango_cairo_show_layout(cr: Handle, layout: Handle);
 }
 
-#[link(name = "libpango-1.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libpango-1.0.so.0", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "pango-1.0"))]
 unsafe extern "C" {
     pub fn pango_font_map_create_context(map: Handle) -> Handle;
     pub fn pango_font_description_from_string(text: *const c_char) -> Handle;

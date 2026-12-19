@@ -384,13 +384,11 @@ pub struct Timeline {
     pub lines: Vec<Line>,
     pub duration: u64,
     space_cues: std::sync::OnceLock<Vec<SpaceCue>>,
-    pub word_synced: bool,
 }
 
 impl Timeline {
     pub fn new(lines: Vec<Line>, duration: u64) -> Self {
         Self {
-            word_synced: lines.iter().any(|line| !line.words.is_empty()),
             lines,
             duration,
             space_cues: Default::default(),

@@ -1,0 +1,50 @@
+name: Windows portable build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-json-c
+      - name: Run Windows tests
+        shell: msys2 {0}
+        run: cargo test --locked
+      - name: Build portable folder
+        id: package
+        shell: msys2 {0}
+        run: bash packaging/windows.sh
+      - name: Check the executable without MSYS2 on PATH
+        shell: pwsh
+        run: |
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = Resolve-Path '${{ steps.package.outputs.folder }}/bin/auxora.exe'
+          $run = Start-Process $exe -ArgumentList '--poster','--snapshot','preview.png' -PassThru -Wait
+          if ($run.ExitCode -ne 0 -or !(Test-Path preview.png)) { throw "Snapshot failed ($($run.ExitCode))" }
+          $window = Start-Process $exe -ArgumentList '--lrc','src/afterglow.lrc' -PassThru
+          try {
+            if (!$window.WaitForInputIdle(15000) -or $window.HasExited) { throw 'GTK window did not start' }
+          } finally {
+            if (!$window.HasExited) { $window.Kill() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Auxora-Windows-x64
+          path: ${{ steps.package.outputs.folder }}
+          if-no-files-found: error

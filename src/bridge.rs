@@ -1,4 +1,10 @@
+#[cfg(unix)]
 mod mpris;
+#[cfg(unix)]
+use mpris as platform;
+#[cfg(windows)]
+#[path = "bridge/windows.rs"]
+mod platform;
 use crate::timeline::{Clock, MAX_LRC, Timeline};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{self, Read};
@@ -39,8 +45,7 @@ pub enum Event {
 }
 
 pub enum Control {
-    Play,
-    Pause,
+    Toggle,
     Previous,
     Next,
     Seek(u64),
@@ -100,6 +105,10 @@ impl Bridge {
         let (art, covers) = Latest::<(String, String)>::channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
+        // Some players acknowledge a command before publishing their new metadata.
+        // Schedule one short follow-up sample without increasing steady-state polling.
+        let control_refresh = Arc::new(AtomicBool::new(false));
+        let pending_refresh = control_refresh.clone();
         let notify = events.clone();
         let feed = thread::spawn(move || {
             let mut preferred = String::new();
@@ -108,7 +117,7 @@ impl Bridge {
             let mut bus = None;
             while !stop.load(Ordering::Relaxed) {
                 if bus.is_none() {
-                    bus = mpris::Bus::open();
+                    bus = platform::Bus::open();
                 }
                 let state = bus.as_ref().and_then(|bus| bus.current(&preferred));
                 if stop.load(Ordering::Relaxed) {
@@ -129,7 +138,14 @@ impl Bridge {
                         }
                         last_art = Some(job);
                     }
-                    thread::park_timeout(Duration::from_millis(if playing { 500 } else { 1000 }));
+                    let wait = if pending_refresh.swap(false, Ordering::Relaxed) {
+                        100
+                    } else if playing {
+                        500
+                    } else {
+                        1000
+                    };
+                    thread::park_timeout(Duration::from_millis(wait));
                 } else {
                     if !disconnected {
                         if notify.send(Event::Disconnected).is_err() {
@@ -182,19 +198,22 @@ impl Bridge {
         let stop = stopped.clone();
         let refresh = feed.thread().clone();
         thread::spawn(move || {
+            let mut bus = None;
             for command in controls {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if mpris::Bus::open()
-                    .and_then(|bus| bus.control(&command))
-                    .is_none()
-                {
+                if bus.is_none() {
+                    bus = platform::Bus::open();
+                }
+                if bus.as_ref().and_then(|b| b.control(&command)).is_none() {
+                    bus = None;
                     if events.send(Event::ControlFailed).is_err() {
                         break;
                     }
                     wake();
                 }
+                control_refresh.store(true, Ordering::Relaxed);
                 refresh.unpark();
             }
         });
@@ -234,6 +253,11 @@ impl Drop for Bridge {
 }
 
 fn bounded_output(command: &mut Process, limit: usize) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -287,6 +311,11 @@ fn download(uri: &str, limit: usize) -> Option<Vec<u8>> {
 }
 
 fn load_artwork(uri: &str, online: bool) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    if let Some(key) = uri.strip_prefix("session:") {
+        return platform::artwork(key);
+    }
+    #[cfg(unix)]
     if let Some(path) = uri.strip_prefix("file://").filter(|p| p.starts_with('/')) {
         use std::os::unix::ffi::OsStringExt;
         let mut bytes = path.bytes();
@@ -466,7 +495,11 @@ impl<'a> Value<'a> {
     }
 }
 
-#[link(name = "libjson-c.so.5", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libjson-c.so.5", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "json-c"))]
 unsafe extern "C" {
     fn json_tokener_parse(text: *const c_char) -> *mut c_void;
     fn json_object_put(object: *mut c_void) -> c_int;
@@ -499,6 +532,7 @@ mod tests {
         assert_eq!(jobs.collect::<Vec<_>>(), vec![10000]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn output_limit_is_inclusive() {
         assert_eq!(

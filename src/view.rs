@@ -2,16 +2,22 @@ use crate::native::*;
 use crate::timeline::Timeline;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
-use std::ffi::{CStr, CString};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::CStr;
+#[cfg(unix)]
+use std::ffi::CString;
+
 use std::path::Path;
 use std::ptr;
 
-#[link(
-    name = "libgdk_pixbuf-2.0.so.0",
-    kind = "dylib",
-    modifiers = "+verbatim"
+#[cfg_attr(
+    unix,
+    link(
+        name = "libgdk_pixbuf-2.0.so.0",
+        kind = "dylib",
+        modifiers = "+verbatim"
+    )
 )]
+#[cfg_attr(windows, link(name = "gdk_pixbuf-2.0"))]
 unsafe extern "C" {
     fn gdk_pixbuf_loader_set_size(loader: Handle, width: i32, height: i32);
     fn gdk_pixbuf_scale_simple(src: Handle, w: i32, h: i32, interpolation: i32) -> Handle;
@@ -30,10 +36,13 @@ unsafe extern "C" {
     fn gdk_pixbuf_get_width(pixbuf: Handle) -> i32;
     fn gdk_pixbuf_get_height(pixbuf: Handle) -> i32;
 }
-#[link(name = "libgtk-4.so.1", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    unix,
+    link(name = "libgtk-4.so.1", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(windows, link(name = "gtk-4"))]
 unsafe extern "C" {
     fn gdk_cairo_set_source_pixbuf(cr: Handle, pixbuf: Handle, x: f64, y: f64);
-    fn g_object_ref(object: Handle) -> Handle;
 }
 
 pub const MAX_COVER: usize = 15 * 1024 * 1024;
@@ -174,11 +183,11 @@ const fn rgba(hex: u32, alpha: f64) -> Color {
 const WHITE: Color = rgb(0xffffff);
 const INK: Color = WHITE;
 const MUTED: Color = rgb(0xcccccc);
-const QUIET: Color = rgb(0xa5a7a1);
-const CHROME_TEXT: Color = rgb(0xf0f0eb);
-const SURFACE: Color = rgb(0x101110);
-const FOCUS: Color = rgb(0xd1ff58);
-const ACCENT: Color = rgb(0xd1ff58);
+const QUIET: Color = rgb(0xa8a8a8);
+const CHROME_TEXT: Color = rgb(0xf7f7f7);
+const SURFACE: Color = rgb(0x080808);
+const FOCUS: Color = rgb(0xffffff);
+const ACCENT: Color = rgb(0xffffff);
 const COVER_SIZE: i32 = 1024;
 const CAIRO_FILTER_GOOD: i32 = 1;
 const CAIRO_FILTER_BEST: i32 = 2;
@@ -210,7 +219,21 @@ pub enum Mode {
     Aura,
 }
 
+const TABS: [(Mode, Action, &str); 7] = [
+    (Mode::Sleeve, Action::Sleeve, "Cover"),
+    (Mode::Poster, Action::Poster, "Poster"),
+    (Mode::Constellation, Action::Constellation, "Constellation"),
+    (Mode::Space, Action::Space, "Space"),
+    (Mode::Pop, Action::Pop, "Pop"),
+    (Mode::Orbit, Action::Orbit, "Orbit"),
+    (Mode::Aura, Action::Aura, "Aura"),
+];
+
 impl Mode {
+    pub fn tab_index(self) -> f64 {
+        TABS.iter().position(|t| t.0 == self).unwrap() as f64
+    }
+
     pub fn background_slot(self) -> Option<usize> {
         match self {
             Self::Sleeve => Some(0),
@@ -258,11 +281,23 @@ pub enum LyricFont {
     NewYork,
 }
 
-pub fn register_lyric_fonts() {
+#[cfg(unix)]
+fn add_font(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     let config = unsafe { FcConfigGetCurrent() };
-    if config.is_null() {
-        return;
-    }
+    !config.is_null()
+        && CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { FcConfigAppFontAddFile(config, path.as_ptr().cast()) != 0 })
+}
+
+#[cfg(windows)]
+fn add_font(path: &Path) -> bool {
+    use windows::Win32::Graphics::Gdi::{AddFontResourceExW, FR_PRIVATE};
+    let name = windows::core::HSTRING::from(path.as_os_str());
+    unsafe { AddFontResourceExW(&name, FR_PRIVATE, None) != 0 }
+}
+
+pub fn register_lyric_fonts() {
     let executable = std::env::current_exe().ok();
     // A packaged binary reads adjacent assets only. Cargo builds can also
     // use the checkout two levels above target/{debug,release}.
@@ -284,10 +319,7 @@ pub fn register_lyric_fonts() {
             .chain(checkout)
         {
             let path = root.join(file);
-            if path.is_file()
-                && let Ok(path) = CString::new(path.as_os_str().as_bytes())
-                && unsafe { FcConfigAppFontAddFile(config, path.as_ptr().cast()) } != 0
-            {
+            if path.is_file() && add_font(&path) {
                 break;
             }
         }
@@ -384,17 +416,22 @@ pub enum MotionLayer {
     Trail,
     Lyrics,
     Progress,
+    Header,
 }
 
 pub const TITLE_BAR_HEIGHT: f64 = 56.;
 const SUB_NAV_HEIGHT: f64 = 40.;
-pub(crate) const FOOTER_HEIGHT: f64 = 83.;
+pub(crate) const FOOTER_HEIGHT: f64 = 116.;
 
 pub struct Geometry {
     stage: Rect,
     footer: Rect,
     controls: [(Action, Rect); 17],
     menu: Option<Rect>,
+}
+
+fn notch_scale(visibility: f64) -> f64 {
+    0.55 + 0.45 * visibility
 }
 
 impl Geometry {
@@ -408,13 +445,13 @@ impl Geometry {
             width,
             footer.y - TITLE_BAR_HEIGHT - SUB_NAV_HEIGHT,
         );
-        let left = inset;
-        let seek_width = width - 2. * left - 365.;
-        let nav = (width * 0.5 - 224.).min(width - inset - 661.).max(62.);
+        let center = width / 2.;
+        let seek_width = (width * 0.52).min(720.);
+        let nav = center - 224.;
         let menu = menu_open.then(|| {
             let rows: usize = MENU_GROUPS.iter().map(|(_, options)| options.len()).sum();
             Rect::new(
-                width - inset - 272.,
+                inset,
                 58.,
                 272.,
                 24. + rows as f64 * MENU_ROW_HEIGHT + MENU_GROUPS.len() as f64 * 26.,
@@ -428,7 +465,7 @@ impl Geometry {
             size,
             size,
         );
-        let right = width - inset;
+        let right = width - if width < 820. { 4. } else { 16. };
         let controls = [
             (Action::Sleeve, Rect::new(nav, 8., 55., 40.)),
             (Action::Poster, Rect::new(nav + 55., 8., 60., 40.)),
@@ -437,24 +474,27 @@ impl Geometry {
             (Action::Pop, Rect::new(nav + 283., 8., 48., 40.)),
             (Action::Orbit, Rect::new(nav + 331., 8., 56., 40.)),
             (Action::Aura, Rect::new(nav + 387., 8., 61., 40.)),
-            (Action::Open, Rect::new(right - 205., 10., 38., 36.)),
-            (Action::Menu, Rect::new(right - 166., 10., 38., 36.)),
+            (Action::Open, Rect::new(inset - 10., 10., 38., 36.)),
+            (Action::Menu, Rect::new(inset + 30., 10., 38., 36.)),
             (Action::Minimize, Rect::new(right - 110., 10., 36., 36.)),
             (Action::Fullscreen, Rect::new(right - 73., 10., 36., 36.)),
             (Action::Close, Rect::new(right - 36., 10., 36., 36.)),
             (Action::Artwork, art),
-            (Action::Prev, Rect::new(left, footer.y + 20., 42., 42.)),
+            (
+                Action::Prev,
+                Rect::new(center - 96., footer.y + 4., 54., 54.),
+            ),
             (
                 Action::Toggle,
-                Rect::new(left + 48., footer.y + 17., 48., 48.),
+                Rect::new(center - 27., footer.y + 4., 54., 54.),
             ),
             (
                 Action::Next,
-                Rect::new(left + 102., footer.y + 20., 42., 42.),
+                Rect::new(center + 42., footer.y + 4., 54., 54.),
             ),
             (
                 Action::Seek,
-                Rect::new(left + 210., footer.y + 27., seek_width, 28.),
+                Rect::new(center - seek_width / 2., footer.y + 68., seek_width, 28.),
             ),
         ];
         Self {
@@ -478,16 +518,52 @@ impl Geometry {
                     mix(cover.w, thumbnail.w),
                     mix(cover.h, thumbnail.h),
                 );
-            } else if action.is_playback() {
-                let dock_offset = self.footer.y - self.stage.bottom();
-                rect.y -= dock_offset * (1. - progress);
+            }
+        }
+        self
+    }
+
+    pub fn for_mode(mut self, mode: Mode) -> Self {
+        if mode == Mode::Poster {
+            for (action, rect) in &mut self.controls {
+                if *action == Action::Artwork {
+                    rect.x = -rect.w - 1.;
+                }
+            }
+        }
+        self
+    }
+
+    pub fn with_header(mut self, visibility: f64, scene: f64) -> Self {
+        for (action, rect) in &mut self.controls {
+            if *action == Action::Artwork {
+                if scene == 1. {
+                    rect.y -= (1. - visibility) * (TITLE_BAR_HEIGHT + 48.);
+                }
+            } else if !action.is_playback() {
+                rect.y -= (1. - visibility) * TITLE_BAR_HEIGHT;
+                if matches!(
+                    action,
+                    Action::Sleeve
+                        | Action::Poster
+                        | Action::Constellation
+                        | Action::Space
+                        | Action::Pop
+                        | Action::Orbit
+                        | Action::Aura
+                ) {
+                    let scale = notch_scale(visibility);
+                    rect.x = self.stage.mid() + (rect.x - self.stage.mid()) * scale;
+                    rect.w *= scale;
+                }
             }
         }
         self
     }
 
     pub fn with_dock(mut self, visibility: f64) -> Self {
-        let offset = (1. - visibility) * self.footer.h;
+        // The transport fades in place. Keep hit targets still throughout the fade.
+        let offset = if visibility > 0. { 0. } else { self.footer.h };
         self.footer.y += offset;
         for (action, rect) in &mut self.controls {
             if action.is_playback() {
@@ -556,6 +632,12 @@ impl Geometry {
 
     fn layer(&self, layer: MotionLayer) -> Rect {
         match layer {
+            MotionLayer::Header => Rect::new(
+                0.,
+                0.,
+                self.stage.w,
+                self.menu.map_or(108., |m| m.bottom() + 2.),
+            ),
             MotionLayer::Trail => self.stage,
             MotionLayer::Lyrics => {
                 Rect::new(0., 0., self.footer.w, self.stage.bottom() + self.footer.h)
@@ -587,6 +669,7 @@ pub struct Frame<'a> {
     pub artwork: Option<(&'a str, &'a [u8])>,
     pub mode: Mode,
     pub appearance: Appearance,
+    pub header_visibility: f64,
     pub dock_visibility: f64,
     pub scene_progress: f64,
     pub live: bool,
@@ -596,7 +679,7 @@ pub struct Frame<'a> {
     pub artist: &'a str,
     pub album: &'a str,
     pub source: &'a str,
-    pub status: &'a str,
+    pub tab_position: f64,
     pub message: &'a str,
     pub notice: Option<&'a str>,
     pub timeline: Option<&'a Timeline>,
@@ -937,12 +1020,13 @@ impl Renderer {
         }
         if !layouts.contains_key(text) {
             let face = match style.face {
+                11 => c"Geist,Inter,Noto Sans,Sans",
                 10 => c"BBH Hegarty,Inter,Sans",
                 7 => c"DejaVu Sans Mono,monospace",
                 9 => c"Prompt,Inter,DejaVu Sans,Sans Heavy",
                 8 => c"Inter,DejaVu Sans,Sans Bold",
                 6 => c"Prompt,Inter,DejaVu Sans,Sans Heavy",
-                3 => c"Liberation Serif Italic",
+                3 => c"Prompt,Inter,DejaVu Sans,Sans Semi-Bold",
                 5 => c"Gloock,DM Serif Display,Georgia,Serif Bold",
                 4 => match self.lyric_font {
                     LyricFont::Default => c"Inter,Noto Sans,Sans Semi-Bold",
@@ -962,9 +1046,11 @@ impl Renderer {
                 pango_font_description_free(font);
                 pango_layout_set_text(layout, text.as_ptr().cast(), text.len() as i32);
                 pango_layout_set_auto_dir(layout, 0);
-                if (style.px >= 17 && style.face == 2) || matches!(style.face, 5 | 6 | 9) {
+                if (style.px >= 17 && style.face == 2) || matches!(style.face, 5 | 6 | 9 | 11) {
                     let attrs = pango_attr_list_new();
                     let spacing = match style.face {
+                        11 if style.px >= 30 => -0.062,
+                        11 => -0.025,
                         6 => 0.025,
                         9 => 0.004,
                         5 if text.contains(char::is_whitespace) => 0.012,
@@ -1030,6 +1116,7 @@ impl Renderer {
                 MotionLayer::Trail,
                 MotionLayer::Lyrics,
                 MotionLayer::Progress,
+                MotionLayer::Header,
             ] {
                 canvas.saved(|| {
                     canvas.clip(geometry.layer(layer));
@@ -1093,44 +1180,38 @@ impl Renderer {
             unsafe {
                 cairo_translate(c.0, -f64::from(bounds.x), -f64::from(bounds.y));
             }
-            if matches!(layer, MotionLayer::Lyrics)
-                && f.mode != Mode::Space
-                && !(matches!(f.mode, Mode::Pop | Mode::Orbit | Mode::Aura)
-                    && f.fullscreen
-                    && f.dock_visibility == 0.)
-            {
-                c.clip(g.stage);
-            }
-            if let Some(menu) = g.menu {
-                unsafe {
-                    cairo_rectangle(c.0, 0., 0., menu.x, f64::from(height));
-                    cairo_rectangle(
-                        c.0,
-                        menu.x,
-                        menu.bottom(),
-                        f64::from(width) - menu.x,
-                        f64::from(height) - menu.bottom(),
-                    );
-                    cairo_rectangle(
-                        c.0,
-                        menu.right(),
-                        0.,
-                        f64::from(width) - menu.right(),
-                        menu.bottom(),
-                    );
-                    cairo_clip(c.0);
-                }
+            let stage = if f.fullscreen && matches!(f.mode, Mode::Pop | Mode::Orbit | Mode::Aura) {
+                Rect::new(0., 0., width.into(), height.into())
+            } else {
+                g.stage
+            };
+            if matches!(layer, MotionLayer::Lyrics) && f.mode != Mode::Space {
+                c.clip(stage);
             }
             match layer {
                 MotionLayer::Trail | MotionLayer::Lyrics => self.stage_body(
                     c,
-                    g.stage,
+                    stage,
                     f64::from(height),
                     f,
                     matches!(layer, MotionLayer::Trail),
                 ),
-                MotionLayer::Progress if f.scene_progress < 1. || f.dock_visibility > 0. => {
-                    self.progress(c, &g, f)
+                MotionLayer::Header => self.top_overlay(c, &g, f),
+                MotionLayer::Progress if f.dock_visibility > 0. => {
+                    let fading = f.dock_visibility < 1.;
+                    if fading {
+                        unsafe {
+                            cairo_push_group(c.0);
+                        }
+                    }
+                    self.footer_chrome(c, &g, f);
+                    self.progress(c, &g, f);
+                    if fading {
+                        unsafe {
+                            cairo_pop_group_to_source(c.0);
+                            cairo_paint_with_alpha(c.0, f.dock_visibility);
+                        }
+                    }
                 }
                 MotionLayer::Progress => {}
             }
@@ -1208,12 +1289,9 @@ impl Renderer {
             }
             if let Some(art) = &mut self.liquid_art {
                 art.paint(c, w, h, phase);
-                let top = if f.fullscreen && f.dock_visibility == 0. && f.scene_progress == 1. {
-                    0.
-                } else {
-                    TITLE_BAR_HEIGHT
-                };
-                art.rim(c, Rect::new(0., top, w, g.footer.y.min(h) - top), phase);
+                if f.mode != Mode::Poster {
+                    art.rim(c, Rect::new(0., 0., w, h), phase);
+                }
             }
         } else {
             self.paint_wallpaper(
@@ -1225,22 +1303,19 @@ impl Renderer {
                 f.scene_progress == 0.,
             );
         }
-        // Fullscreen Space composites the scene before the controls can
-        // return early. Its background and words share a single GTK snapshot.
+        // Fullscreen Space composites its background and words below both overlays.
         if f.mode == Mode::Space && f.fullscreen && f.scene_progress > 0. {
             self.draw_space_stage(c, w, h, f);
         }
-        if f.mode.immersive()
-            && f.fullscreen
-            && f.dock_visibility == 0.
-            && f.scene_progress == 1.
-            && g.menu.is_none()
-            && f.focus.is_none()
-            && f.hover.is_none()
-        {
-            return;
+        if f.scene_progress < 1. && f.mode != Mode::Poster {
+            self.draw_sleeve(c, &g, f);
         }
-        self.control(c, &g, f, Action::Artwork, |renderer, art| {
+    }
+
+    fn draw_sleeve(&mut self, c: &Canvas, g: &Geometry, f: &Frame<'_>) {
+        let w = g.stage.w;
+        let h = g.stage.bottom() + FOOTER_HEIGHT;
+        self.control(c, g, f, Action::Artwork, |renderer, art| {
             // Use an exact thumbnail and reuse the large sleeve across small resizes.
             let (size, texture) = if matches!(renderer.cover, Some((_, Some(_)))) {
                 let side = if f.scene_progress == 1. {
@@ -1274,7 +1349,8 @@ impl Renderer {
                 (COVER_SIZE, renderer.fallback_art())
             };
             c.saved(|| unsafe {
-                c.clip(art);
+                c.rounded(art, art.w * 0.065);
+                cairo_clip(c.0);
                 cairo_translate(c.0, art.x, art.y);
                 cairo_scale(c.0, art.w / f64::from(size), art.h / f64::from(size));
                 cairo_set_source_surface(c.0, texture.0, 0., 0.);
@@ -1282,11 +1358,11 @@ impl Renderer {
                 cairo_paint(c.0);
             });
             if f.hover == Some(Action::Artwork) {
-                c.panel(art, 0., rgba(0xffffff, 0.06), Some(ACCENT));
+                c.panel(art, art.w * 0.065, rgba(0xffffff, 0.06), Some(ACCENT));
             }
             if f.scene_progress == 0. {
                 renderer.track_details(c, art, w, f);
-            } else if f.scene_progress == 1. && f.dock_visibility > 0. && f.mode != Mode::Space {
+            } else if f.scene_progress == 1. && f.mode != Mode::Space {
                 let x = art.right() + 12.;
                 let available = (w / 2. - x - 100.).max(100.);
                 renderer.label(
@@ -1305,11 +1381,38 @@ impl Renderer {
                 );
             }
         });
-        self.header(c, &g, f);
-        if f.scene_progress < 1. || f.dock_visibility > 0. {
-            self.footer_chrome(c, &g, f);
+    }
+
+    fn top_overlay(&mut self, c: &Canvas, g: &Geometry, f: &Frame<'_>) {
+        let w = g.stage.w;
+        let top = f.header_visibility;
+        if top > 0. && f.scene_progress == 1. && f.mode != Mode::Poster {
+            c.saved(|| {
+                unsafe {
+                    cairo_translate(c.0, 0., -(1. - top) * (TITLE_BAR_HEIGHT + 48.));
+                }
+                self.draw_sleeve(c, g, f);
+            });
         }
-        self.appearance_menu(c, &g, f);
+        if top > 0. {
+            c.saved(|| {
+                unsafe {
+                    c.clip(Rect::new(0., 0., w, TITLE_BAR_HEIGHT));
+                    cairo_translate(c.0, 0., -TITLE_BAR_HEIGHT * (1. - top));
+                    if top < 1. {
+                        cairo_push_group(c.0);
+                    }
+                }
+                self.header(c, g, f);
+                if top < 1. {
+                    unsafe {
+                        cairo_pop_group_to_source(c.0);
+                        cairo_paint_with_alpha(c.0, top);
+                    }
+                }
+            });
+        }
+        self.appearance_menu(c, g, f);
     }
 
     fn paint_wallpaper(
@@ -1538,8 +1641,8 @@ impl Renderer {
     fn track_details(&mut self, c: &Canvas, art: Rect, w: f64, f: &Frame<'_>) {
         let x = art.right() + w * 0.065;
         let width = w - x - w * 0.06;
-        let size = (w * 0.056).clamp(36., 86.) as i32;
-        let mut title = Type::new(8, size, CHROME_TEXT).wrap(width, 2);
+        let size = (w * 0.062).clamp(36., 86.) as i32;
+        let mut title = Type::new(11, size, CHROME_TEXT).wrap(width, 2);
         // Fit multi-line titles within the available height.
         while self.layout(f.title, title).h as f64 > art.h * 0.44 && title.px > 28 {
             title.px -= 3;
@@ -1547,22 +1650,22 @@ impl Renderer {
         let height = self.layout(f.title, title).h as f64;
         let middle = art.y + art.h / 2.;
         let y = middle - height / 2. - 14.;
+        waveform(c, x + 8., y - 20., WHITE);
         let tag = if f.playing {
-            "NOW PLAYING"
-        } else if f.timeline.is_some() || f.duration > 0 {
-            "PAUSED"
+            "Now playing"
+        } else if f.duration > 0 {
+            "Paused"
         } else {
-            "STANDBY"
+            "Standby"
         };
-        c.panel(Rect::new(x, y - 28., 7., 7.), 0., ACCENT, None);
-        self.label(c, tag, x + 17., y - 33., Type::new(7, 13, ACCENT));
+        self.label(c, tag, x + 26., y - 30., Type::new(11, 14, CHROME_TEXT));
         self.label(c, f.title, x - 2., y, title);
         self.label(
             c,
             f.artist,
             x,
             y + height + 4.,
-            Type::new(0, (w * 0.021).clamp(17., 28.) as i32, CHROME_TEXT).wrap(width, 1),
+            Type::new(11, (w * 0.026).clamp(18., 32.) as i32, MUTED).wrap(width, 1),
         );
         let caption = if f.timeline.is_none() && !f.message.is_empty() {
             f.message
@@ -1575,61 +1678,79 @@ impl Renderer {
             c,
             caption,
             x,
-            y + height + 46.,
-            Type::new(0, 15, QUIET).wrap(width, 2),
+            y + height + 49.,
+            Type::new(11, 15, QUIET).wrap(width, 2),
         );
     }
 
     fn header(&mut self, c: &Canvas, g: &Geometry, f: &Frame<'_>) {
         let w = g.stage.w;
-        let x = g.rect(Action::Prev).x;
-        c.panel(Rect::new(0., 0., w, TITLE_BAR_HEIGHT), 0., SURFACE, None);
-        c.path(&[(0., 55.5), (w, 55.5)], 1., rgba(0xffffff, 0.14));
-        for i in 0..3 {
-            let x = x + i as f64 * 7.;
-            c.path(
-                &[(x, 37.), (x + 6., 19.), (x + 11., 19.), (x + 5., 37.)],
-                0.,
-                ACCENT,
+        c.saved(|| {
+            let scale = notch_scale(f.header_visibility);
+            let edge = TITLE_BAR_HEIGHT * (1. - f.header_visibility);
+            unsafe {
+                cairo_translate(c.0, w * (1. - scale) / 2., 0.);
+                cairo_scale(c.0, scale, 1.);
+            }
+            let left = g.rect(Action::Sleeve).x - 14.;
+            let right = w - left;
+            // Tangent shoulders join the notch to the window edge.
+            unsafe {
+                cairo_move_to(c.0, left - 24., edge - 0.5);
+                cairo_curve_to(c.0, left + 10., edge, left - 12., 55., left + 30., 55.);
+                cairo_line_to(c.0, right - 30., 55.);
+                cairo_curve_to(
+                    c.0,
+                    right + 12.,
+                    55.,
+                    right - 10.,
+                    edge,
+                    right + 24.,
+                    edge - 0.5,
+                );
+                c.source(rgb(0x000000));
+                cairo_fill_preserve(c.0);
+                c.source(rgba(0xffffff, 0.19));
+                cairo_set_line_width(c.0, 1.);
+                cairo_stroke(c.0);
+            }
+            let index = f.tab_position.floor() as usize;
+            let current = g.rect(TABS[index].1);
+            let next = g.rect(TABS[(index + 1).min(TABS.len() - 1)].1);
+            let t = f.tab_position.fract();
+            let pill = Rect::new(
+                current.x + (next.x - current.x) * t,
+                11.,
+                current.w + (next.w - current.w) * t,
+                32.,
             );
-        }
-        if g.rect(Action::Sleeve).x >= 139. {
-            self.label(c, "Auxora", x + 33., 14., Type::new(8, 20, CHROME_TEXT));
-        }
-        for (action, label, selected) in [
-            (Action::Sleeve, "Cover", f.mode == Mode::Sleeve),
-            (Action::Poster, "Poster", f.mode == Mode::Poster),
-            (
-                Action::Constellation,
-                "Constellation",
-                f.mode == Mode::Constellation,
-            ),
-            (Action::Space, "Space", f.mode == Mode::Space),
-            (Action::Pop, "Pop", f.mode == Mode::Pop),
-            (Action::Orbit, "Orbit", f.mode == Mode::Orbit),
-            (Action::Aura, "Aura", f.mode == Mode::Aura),
-        ] {
-            self.control(c, g, f, action, |renderer, rect| {
-                let color = if selected {
-                    ACCENT
-                } else if f.hover == Some(action) {
-                    WHITE
-                } else {
-                    QUIET
-                };
-                renderer.centered(c, label, rect.mid(), 28., Type::new(2, 14, color));
-                if selected {
-                    c.panel(
-                        Rect::new(rect.x + 13., 53., rect.w - 26., 3.),
-                        0.,
-                        ACCENT,
-                        None,
-                    );
-                }
-            });
-        }
-        let divider = g.rect(Action::Menu).right() + 9.;
-        c.path(&[(divider, 19.), (divider, 37.)], 1., rgba(0xffffff, 0.20));
+            c.panel(pill, 16., WHITE, None);
+            for (_, action, label) in TABS {
+                self.control(c, g, f, action, |renderer, rect| {
+                    let color = if f.hover == Some(action) {
+                        WHITE
+                    } else {
+                        MUTED
+                    };
+                    renderer.centered(c, label, rect.mid(), 27., Type::new(11, 13, color));
+                    if rect.x < pill.right() && rect.right() > pill.x {
+                        c.saved(|| {
+                            c.rounded(pill, 16.);
+                            unsafe {
+                                cairo_clip(c.0);
+                            }
+                            renderer.centered(
+                                c,
+                                label,
+                                rect.mid(),
+                                27.,
+                                Type::new(11, 13, SURFACE),
+                            );
+                        });
+                    }
+                });
+            }
+        });
         for (action, symbol) in [
             (Action::Open, "open"),
             (Action::Menu, "settings"),
@@ -1647,7 +1768,7 @@ impl Renderer {
             self.control(c, g, f, action, |_, r| {
                 let active =
                     f.hover == Some(action) || (action == Action::Menu && f.appearance.menu_open);
-                let color = if active { ACCENT } else { CHROME_TEXT };
+                let color = if active { MUTED } else { WHITE };
                 let x = r.mid();
                 match action {
                     Action::Menu => {
@@ -1678,7 +1799,7 @@ impl Renderer {
 
     fn appearance_menu(&mut self, c: &Canvas, g: &Geometry, f: &Frame<'_>) {
         let Some(rect) = g.menu else { return };
-        c.panel(rect, 0., rgb(0x1a1c19), Some(rgba(0xffffff, 0.17)));
+        c.panel(rect, 20., rgb(0x111111), Some(rgba(0xffffff, 0.17)));
         let mut y = rect.y + 12.;
         for (heading, options) in MENU_GROUPS {
             self.label(
@@ -1686,7 +1807,7 @@ impl Renderer {
                 &heading.to_uppercase(),
                 rect.x + 20.,
                 y,
-                Type::new(7, 12, QUIET),
+                Type::new(11, 12, QUIET),
             );
             y += 26. + options.len() as f64 * MENU_ROW_HEIGHT;
         }
@@ -1705,10 +1826,10 @@ impl Renderer {
             };
             let focused = f.focus == Some(action);
             if focused || f.hover == Some(action) {
-                c.panel(row, 0., rgba(0xffffff, 0.07), focused.then_some(FOCUS));
+                c.panel(row, 12., rgba(0xffffff, 0.07), focused.then_some(FOCUS));
             }
             let color = if selected { ACCENT } else { CHROME_TEXT };
-            self.label(c, label, row.x + 12., row.y + 6., Type::new(2, 14, color));
+            self.label(c, label, row.x + 12., row.y + 6., Type::new(11, 14, color));
             if selected {
                 let x = row.right() - 18.;
                 let y = row.y + row.h / 2.;
@@ -1722,10 +1843,7 @@ impl Renderer {
     }
 
     fn draw_space_stage(&mut self, c: &Canvas, w: f64, h: f64, f: &Frame<'_>) {
-        c.saved(|| {
-            c.clip(Rect::new(0., 0., w, h - FOOTER_HEIGHT * f.dock_visibility));
-            self.space_scene(c, Rect::new(0., 0., w, h), f);
-        });
+        self.space_scene(c, Rect::new(0., 0., w, h), f);
     }
 
     fn stage_body(
@@ -1742,17 +1860,12 @@ impl Renderer {
         if matches!(f.mode, Mode::Pop | Mode::Orbit | Mode::Aura) && (trail || f.timeline.is_some())
         {
             if !trail && f.scene_progress > 0. {
-                let area = if f.fullscreen && f.dock_visibility == 0. {
-                    Rect::new(0., 0., rect.w, window_height)
-                } else {
-                    rect
-                };
                 if f.mode == Mode::Orbit {
-                    self.orbit(c, area, f);
+                    self.orbit(c, rect, f);
                 } else if f.mode == Mode::Aura {
-                    self.aura(c, area, f);
+                    self.aura(c, rect, f);
                 } else {
-                    self.pop(c, area, f);
+                    self.pop(c, rect, f);
                 }
             }
             return;
@@ -1843,7 +1956,7 @@ impl Renderer {
                 notice,
                 x,
                 rect.bottom() - 27.,
-                Type::new(0, 12, rgba(0xd1ff58, alpha))
+                Type::new(0, 12, rgba(0xffffff, alpha))
                     .wrap(width, 1)
                     .centered(),
             );
@@ -1851,29 +1964,14 @@ impl Renderer {
     }
 
     fn footer_chrome(&mut self, c: &Canvas, g: &Geometry, f: &Frame<'_>) {
-        let toggle = g.rect(Action::Toggle);
-        let mid = toggle.y + toggle.h / 2.;
-        let top = mid - 41.;
-        c.panel(
-            Rect::new(0., top, g.stage.w, FOOTER_HEIGHT),
-            0.,
-            SURFACE,
-            None,
-        );
-        c.path(
-            &[(0., top + 0.5), (g.stage.w, top + 0.5)],
-            1.,
-            rgba(0xffffff, 0.14),
-        );
-        let x = g.rect(Action::Seek).right() + 78.;
-        waveform(c, x, mid, if f.playing { ACCENT } else { QUIET });
-        self.centered(
-            c,
-            f.status,
-            x + 50.,
-            mid,
-            Type::new(2, 12, CHROME_TEXT).wrap(84., 1).centered(),
-        );
+        if f.mode != Mode::Sleeve || f.appearance.background != Background::Album {
+            c.linear(
+                (0., g.footer.y),
+                (0., g.footer.bottom()),
+                &[(0., rgba(0, 0.)), (1., rgba(0, 0.78))],
+            );
+            c.paint();
+        }
         for (action, symbol, enabled) in [
             (Action::Prev, "prev", f.previous),
             (
@@ -1885,15 +1983,22 @@ impl Renderer {
         ] {
             self.control(c, g, f, action, |_, control| {
                 let hovered = f.hover == Some(action) && enabled;
-                let color = if !enabled {
-                    rgba(0xffffff, 0.28)
-                } else if action == Action::Toggle {
-                    c.panel(control, 2., if hovered { WHITE } else { ACCENT }, None);
+                let color = if action == Action::Toggle {
+                    let fill = if !enabled {
+                        rgb(0x666666)
+                    } else if hovered {
+                        MUTED
+                    } else {
+                        WHITE
+                    };
+                    c.panel(control, 27., fill, None);
                     SURFACE
+                } else if !enabled {
+                    rgba(0xffffff, 0.28)
                 } else if hovered {
-                    ACCENT
+                    WHITE
                 } else {
-                    CHROME_TEXT
+                    MUTED
                 };
                 c.saved(|| unsafe {
                     cairo_translate(c.0, control.mid(), control.y + control.h / 2.);
@@ -1907,7 +2012,7 @@ impl Renderer {
     fn progress(&mut self, c: &Canvas, g: &Geometry, f: &Frame<'_>) {
         let track = g.rect(Action::Seek);
         let y = track.y + track.h / 2.;
-        let time = Type::new(7, 12, CHROME_TEXT);
+        let time = Type::new(11, 13, CHROME_TEXT);
         let elapsed = formatted_time(f.position);
         let elapsed_width = f64::from(self.layout(&elapsed, time).w);
         self.label(c, &elapsed, track.x - elapsed_width - 12., y - 8., time);
@@ -1926,12 +2031,7 @@ impl Renderer {
             if fill > 0. {
                 c.panel(Rect::new(bar.x, bar.y, fill, thickness), 0., ACCENT, None);
             }
-            c.panel(
-                Rect::new(track.x + fill - 1.5, y - 7., 3., 14.),
-                0.,
-                ACCENT,
-                None,
-            );
+            c.dot(track.x + fill, y, if hovered { 6. } else { 4. }, WHITE);
         }
         if f.focus == Some(Action::Seek) {
             c.rounded(Rect::new(track.x - 8., y - 10., track.w + 16., 20.), 10.);
@@ -1990,15 +2090,16 @@ fn icon(c: &Canvas, symbol: &str, x: f64, y: f64, color: Color) {
         "prev" | "next" => {
             let d = if symbol == "prev" { -1. } else { 1. };
             c.path(
-                &[
-                    (x - 5. * d, y - 5.5),
-                    (x + 3. * d, y),
-                    (x - 5. * d, y + 5.5),
-                ],
+                &[(x - 6. * d, y - 6.), (x + 4. * d, y), (x - 6. * d, y + 6.)],
                 0.,
                 color,
             );
-            stroke(&[(x + 5. * d, y - 5.), (x + 5. * d, y + 5.)]);
+            c.panel(
+                Rect::new(x + 5. * d - 1., y - 6., 2., 12.),
+                0.8,
+                color,
+                None,
+            );
         }
         "fullscreen" | "restore" => {
             for (dx, dy) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
@@ -2024,28 +2125,26 @@ fn icon(c: &Canvas, symbol: &str, x: f64, y: f64, color: Color) {
 }
 
 fn artwork_render(c: &Canvas) {
-    // A screen-printed sleeve for tracks without cover art.
-    c.source(rgb(0xf15b36));
+    // A monochrome sleeve with a twisted stack of elliptical grooves.
+    c.source(rgb(0xeeeeee));
     c.paint();
     c.saved(|| unsafe {
         cairo_translate(c.0, 220., 220.);
-        cairo_rotate(c.0, -0.53);
-        for i in 0..54 {
-            let t = i as f64 / 53.;
-            let radius = 243. - t * 186.;
-            let cx = -70. + t * 147.;
-            let cy = 23. - t * 61.;
-            c.source(if i % 2 == 0 {
-                rgb(0x191914)
-            } else {
-                rgb(0xf5e7cc)
+        cairo_rotate(c.0, -0.68);
+        for i in 0..96 {
+            let t = i as f64 / 95.;
+            c.saved(|| {
+                cairo_translate(c.0, (t - 0.5) * 245., (t * TAU).sin() * 35.);
+                cairo_rotate(c.0, 0.74 * (t * TAU).cos());
+                cairo_scale(c.0, 0.44, 1.);
+                cairo_arc(c.0, 0., 0., 120. + 26. * (t * TAU).cos(), 0., TAU);
+                c.source(rgb(0x090909));
+                cairo_fill_preserve(c.0);
+                c.source(rgb(0xdadada));
+                cairo_set_line_width(c.0, 1.1);
+                cairo_stroke(c.0);
             });
-            cairo_arc(c.0, cx, cy, radius, 0., TAU);
-            cairo_set_line_width(c.0, 1.5 + 1.35 * (t * PI).sin());
-            cairo_stroke(c.0);
         }
-        c.dot(77., -38., 55., rgb(0x191914));
-        c.dot(77., -38., 8., rgb(0xf5e7cc));
     });
 }
 
@@ -2097,6 +2196,51 @@ mod player_tests {
             assert_eq!(renderer.poster_cache.is_some(), mode == Mode::Poster);
             assert_eq!(renderer.liquid_art.is_some(), mode == Mode::Poster);
             assert_eq!(renderer.wallpaper.is_some(), mode == Mode::Sleeve);
+        }
+    }
+
+    #[test]
+    fn revealing_overlays_keeps_fullscreen_scene_pixels_fixed() {
+        let mut state = crate::State::new(false);
+        state.online = Some(Timeline::demo());
+        let mut renderer = Renderer::new();
+        for (mode, _, name) in TABS {
+            state.show_scene(mode, state.clock.anchor);
+            state.scene_from = f64::from(mode.immersive());
+            let mut frame = state.frame(state.clock.anchor, true);
+            frame.position = 19400;
+            let mut scene = |top, bottom| {
+                frame.header_visibility = top;
+                frame.dock_visibility = bottom;
+                let screen = Surface::image(740, 540);
+                screen.draw(|c| {
+                    renderer.draw_chrome(c.0, 740, 540, &frame);
+                    renderer.draw_motion(c.0, 740, 540, &frame, MotionLayer::Lyrics);
+                });
+                unsafe {
+                    cairo_surface_flush(screen.0);
+                    let size = cairo_image_surface_get_stride(screen.0) as usize * 540;
+                    std::slice::from_raw_parts(cairo_image_surface_get_data(screen.0), size)
+                        .to_vec()
+                }
+            };
+            let hidden = scene(0., 0.);
+            assert!(scene(1., 1.) == hidden, "{name} changed behind controls");
+            assert!(scene(0.4, 0.7) == hidden, "{name} shifted mid-transition");
+        }
+    }
+
+    #[test]
+    fn transport_targets_stay_fixed_and_poster_has_no_thumbnail_target() {
+        for visibility in [0.01, 0.5, 1.] {
+            let g = Geometry::new(740, 540, false)
+                .with_scene(1.)
+                .for_mode(Mode::Poster)
+                .with_dock(visibility);
+            assert_eq!(g.hit(40., 80.), None);
+            assert_eq!(g.hit(301., 455.), Some(Action::Prev));
+            assert_eq!(g.hit(370., 455.), Some(Action::Toggle));
+            assert_eq!(g.hit(439., 455.), Some(Action::Next));
         }
     }
 
@@ -2166,6 +2310,7 @@ mod player_tests {
         state.appearance.background = Background::Artwork;
         let mut frame = state.frame(state.clock.anchor, true);
         frame.dock_visibility = 0.;
+        frame.header_visibility = 0.;
         frame.artwork = Some((
             "bands",
             b"P6\n1 3\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff",
@@ -2290,6 +2435,22 @@ mod player_tests {
                 assert_eq!(g.seek_fraction(seek.right() + 1.), 1.);
                 assert!(seek.y >= g.layer(MotionLayer::Progress).y);
             }
+        }
+    }
+
+    #[test]
+    fn fullscreen_edges_hide_independently() {
+        let geometry = |top, bottom| {
+            Geometry::new(1160, 750, false)
+                .with_scene(1.)
+                .with_header(top, 1.)
+                .with_dock(bottom)
+        };
+        for (top, bottom) in [(0., 0.), (0., 1.), (1., 0.), (1., 1.)] {
+            let g = geometry(top, bottom);
+            assert_eq!(g.hit(590., 27.), (top > 0.).then_some(Action::Space));
+            assert_eq!(g.hit(40., 80.), (top > 0.).then_some(Action::Artwork));
+            assert_eq!(g.hit(580., 665.), (bottom > 0.).then_some(Action::Toggle));
         }
     }
 
